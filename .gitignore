@@ -19,3 +19,5 @@ Thumbs.db
 # Build artifacts
 *.luac
 *.zip
+
+!weread_sync/settings.lua

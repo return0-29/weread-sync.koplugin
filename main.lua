@@ -8,8 +8,13 @@ local NetworkMgr = require("ui/network/manager")
 local _ = require("gettext")
 local logger = require("logger")
 local Menu = require("ui/widget/menu")
+local ImageWidget = require("ui/widget/imagewidget")
+local Screen = require("device").screen
+local Size = require("ui/size")
 local Settings = require("weread_sync/settings")
 local API = require("weread_sync/api")
+local Protocol = require("weread_sync/protocol")
+local CoverCache = require("weread_sync/cover_cache")
 local Position = require("weread_sync/position")
 local Cookie = require("weread_sync/cookie")
 local WebClient = require("weread_sync/web_client")
@@ -270,12 +275,41 @@ function WeReadSync:bindCurrentBookFromShelf()
             suggested_book = author_matches[1]
         end
 
+        local cover_width = Screen:scaleBySize(42)
+        local cover_height = Screen:scaleBySize(58)
+        local function cover_widget(path)
+            if not path then return nil end
+            local ok, widget = pcall(function()
+                return ImageWidget:new{
+                    file = path,
+                    width = cover_width,
+                    height = cover_height,
+                    scale_factor = 0,
+                    original_in_nightmode = false,
+                }
+            end)
+            if not ok then
+                logger.warn("WeReadSync: unable to create shelf cover widget", tostring(widget))
+                return nil
+            end
+            return widget
+        end
+        local function cached_cover_widget(book_id)
+            local ok, path = pcall(CoverCache.getCachedPath, CoverCache, book_id)
+            if not ok then
+                logger.warn("WeReadSync: unable to read shelf cover cache", tostring(path))
+                return nil
+            end
+            return cover_widget(path)
+        end
+
         local items = {}
         if suggested_book then
             items[#items + 1] = {
                 text = "★ " .. suggested_book.title,
                 mandatory = _("按当前本地书名匹配，请确认版本"),
                 book = suggested_book,
+                state = cached_cover_widget(suggested_book.book_id),
                 bold = true,
             }
         end
@@ -284,19 +318,25 @@ function WeReadSync:bindCurrentBookFromShelf()
                 text = book.title ~= "" and book.title or book.book_id,
                 mandatory = book.author ~= "" and book.author or nil,
                 book = book,
+                state = cached_cover_widget(book.book_id),
             }
         end
 
         local picker
+        local cover_download_running, cover_download_pending = false, false
+        local requestCurrentPageCovers
         picker = Menu:new{
             title = string.format(_("微信读书书架（%d 本）"), #all_books),
-            subtitle = _("选择与当前本地书籍对应的书名"),
+            subtitle = _("选择与当前本地书籍对应的书名；封面会在后台加载"),
             item_table = items,
-            items_per_page = 12,
+            items_per_page = 8,
             covers_fullscreen = true,
             is_borderless = true,
+            state_w = cover_width + Size.span.horizontal_default,
+            close_callback = function() picker.closed = true end,
             onMenuSelect = function(menu, item)
                 local ok, bind_err = pcall(function()
+                    picker.closed = true
                     UIManager:close(menu)
                     local book = item.book
                     self:showInfo(_("正在验证书籍并保存绑定……"))
@@ -314,11 +354,12 @@ function WeReadSync:bindCurrentBookFromShelf()
                             end
                             local title = tostring(record.title or record.bookName or book.title or "")
                             local author = tostring(record.author or book.author or "")
+                            local cover_url = Protocol.normalize_cover_url(record.cover or book.cover)
                             self.settings:bindBook(position.file_path, {
                                 book_id = book.book_id,
                                 title = title,
                                 author = author,
-                                cover = record.cover or book.cover,
+                                cover = cover_url,
                                 file_size = identity.size,
                                 file_sha256 = identity.sha256,
                                 file_quick_sha256 = identity.quick_sha256,
@@ -343,7 +384,73 @@ function WeReadSync:bindCurrentBookFromShelf()
                 end
             end,
         }
+
+        local function applyCoverPaths(paths)
+            for _, item in ipairs(items) do
+                local book_id = tostring(item.book.book_id)
+                local path = paths[book_id]
+                if path and not item.state then
+                    item.cover_path = path
+                    item.state = cover_widget(path)
+                end
+            end
+        end
+
+        requestCurrentPageCovers = function()
+            if picker.closed then return end
+            if cover_download_running then
+                cover_download_pending = true
+                return
+            end
+            local first = ((picker.page or 1) - 1) * (picker.perpage or 8) + 1
+            local last = math.min(#items, first + (picker.perpage or 8) - 1)
+            local records = {}
+            for index = first, last do
+                local item = items[index]
+                if item and not item.state and item.book.cover then
+                    records[#records + 1] = {
+                        book_id = item.book.book_id,
+                        cover_url = Protocol.normalize_cover_url(item.book.cover),
+                    }
+                end
+            end
+            if #records == 0 then return end
+
+            cover_download_running = true
+            local started, start_err = pcall(CoverCache.downloadAsync, CoverCache, records, function(paths)
+                cover_download_running = false
+                local ok, update_err = pcall(function()
+                    if not picker.closed then
+                        applyCoverPaths(paths or {})
+                        picker:updateItems()
+                    end
+                end)
+                if not ok then
+                    logger.warn("WeReadSync: failed to refresh shelf cover thumbnails", tostring(update_err))
+                end
+                if cover_download_pending and not picker.closed then
+                    cover_download_pending = false
+                    local request_ok, request_err = pcall(requestCurrentPageCovers)
+                    if not request_ok then
+                        logger.warn("WeReadSync: unable to request next shelf cover page", tostring(request_err))
+                    end
+                end
+            end)
+            if not started then
+                cover_download_running = false
+                cover_download_pending = false
+                logger.warn("WeReadSync: unable to start shelf cover downloads", tostring(start_err))
+            end
+        end
+
+        local original_on_goto_page = picker.onGotoPage
+        picker.onGotoPage = function(menu, page)
+            local result = original_on_goto_page(menu, page)
+            requestCurrentPageCovers()
+            return result
+        end
         UIManager:show(picker)
+        requestCurrentPageCovers()
     end)
 end
 

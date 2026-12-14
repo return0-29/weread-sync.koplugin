@@ -135,6 +135,7 @@ local function normalize_shelf(result)
                     book_id = tostring(id),
                     title = tostring(item.title or item.bookName or item.name or ""),
                     author = tostring(item.author or item.authorName or ""),
+                    cover = type(item.cover) == "string" and item.cover or nil,
                     category = tostring(item.category or item.type or ""),
                     raw = item,
                 }

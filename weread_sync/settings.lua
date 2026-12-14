@@ -51,6 +51,7 @@ function Settings:bindBook(file_path, book)
             book_id = tostring(book.book_id),
             title = tostring(book.title or ""),
             author = tostring(book.author or ""),
+            cover = type(book.cover) == "string" and book.cover or nil,
             file_size = tonumber(book.file_size),
             file_sha256 = type(book.file_sha256) == "string" and book.file_sha256 or nil,
             file_quick_sha256 = type(book.file_quick_sha256) == "string" and book.file_quick_sha256 or nil,

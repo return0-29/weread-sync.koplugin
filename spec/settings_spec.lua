@@ -25,9 +25,10 @@ assert(settings:getPendingCheckpoint("D:/book.epub") == nil)
 assert(settings:clearPendingCheckpoint("D:/book.epub") == false)
 
 settings:bindBook("D:/book.epub", {
-    book_id = "BOOK-1", title = "Test",
+    book_id = "BOOK-1", title = "Test", cover = "https://cover.example/book.jpg",
     file_size = 100, file_quick_sha256 = "quick",
 })
+assert(settings:getBookBinding("D:/book.epub").cover == "https://cover.example/book.jpg")
 settings:setPendingCheckpoint("D:/book.epub", checkpoint)
 settings:unbindBook("D:/book.epub")
 assert(settings:getBookBinding("D:/book.epub") == nil)

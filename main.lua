@@ -6,6 +6,8 @@ local InputDialog = require("ui/widget/inputdialog")
 local UIManager = require("ui/uimanager")
 local NetworkMgr = require("ui/network/manager")
 local _ = require("gettext")
+local logger = require("logger")
+local Menu = require("ui/widget/menu")
 local Settings = require("weread_sync/settings")
 local API = require("weread_sync/api")
 local Position = require("weread_sync/position")
@@ -226,93 +228,122 @@ function WeReadSync:bindCurrentBookFromShelf()
             return
         end
 
-        local search_dialog
-        search_dialog = InputDialog:new{
-            title = string.format(_("从微信读书书架选择（共 %d 本）"), #all_books),
-            input = "",
-            input_hint = _("输入书名或作者关键词；留空显示前 24 本"),
-            buttons = {{
-                { text = _("取消"), id = "close",
-                    callback = function() UIManager:close(search_dialog) end },
-                { text = _("搜索书架"), is_enter_default = true,
-                    callback = function()
-                        local query = tostring(search_dialog:getInputText() or "")
-                            :gsub("^%s+", ""):gsub("%s+$", ""):lower()
-                        UIManager:close(search_dialog)
-                        local matches = {}
-                        for _, book in ipairs(all_books) do
-                            local haystack = (book.title .. " " .. book.author .. " " .. book.book_id):lower()
-                            if query == "" or haystack:find(query, 1, true) then
-                                matches[#matches + 1] = book
-                            end
-                        end
-                        if #matches == 0 then
-                            self:showInfo(_("没有找到匹配的书籍，请重新绑定并尝试其他关键词。"))
-                            return
-                        end
-                        if #matches > 24 then
-                            self:showInfo(string.format(
-                                _("匹配到 %d 本书，结果过多。请使用更具体的书名或作者关键词。"), #matches
-                            ))
-                            return
-                        end
+        local local_title, local_author = "", ""
+        local props = self.ui.doc_props
+        if type(props) ~= "table" and type(self.ui.document.getProps) == "function" then
+            local ok, value = pcall(self.ui.document.getProps, self.ui.document)
+            if ok and type(value) == "table" then props = value end
+        end
+        if type(props) == "table" then
+            local_title = tostring(props.title or props.display_title or "")
+            if type(props.author) == "string" then
+                local_author = props.author
+            elseif type(props.authors) == "string" then
+                local_author = props.authors
+            end
+        end
+        if local_title == "" then
+            local_title = tostring(position.file_path):match("([^/\\]+)$") or ""
+            local_title = local_title:gsub("%.[^%.]+$", "")
+        end
 
-                        local picker
-                        local buttons = {}
-                        for _, book in ipairs(matches) do
-                            local label = book.title ~= "" and book.title or book.book_id
-                            if book.author ~= "" then label = label .. " — " .. book.author end
-                            buttons[#buttons + 1] = {{
-                                text = label,
-                                callback = function()
-                                    UIManager:close(picker)
-                                    self:showInfo(_("正在验证书籍并保存绑定……"))
-                                    self.api:getBookInfoAsync(book.book_id, function(info, info_err)
-                                        if not info then
-                                            self:showInfo(_("书籍信息验证失败：") .. tostring(info_err))
-                                            return
-                                        end
-                                        local record = type(info.book) == "table" and info.book or info
-                                        local returned_id = record.bookId or record.book_id
-                                        if returned_id ~= nil and tostring(returned_id) ~= book.book_id then
-                                            self:showInfo(_("Gateway 返回的 bookId 不一致，未绑定。"))
-                                            return
-                                        end
-                                        local title = tostring(record.title or record.bookName or book.title or "")
-                                        local author = tostring(record.author or book.author or "")
-                                        self.settings:bindBook(position.file_path, {
-                                            book_id = book.book_id,
-                                            title = title,
-                                            author = author,
-                                            file_size = identity.size,
-                                            file_sha256 = identity.sha256,
-                                            file_quick_sha256 = identity.quick_sha256,
-                                            file_mtime = identity.mtime,
-                                        })
-                                        self:showInfo(string.format(
-                                            _("绑定成功。\n书名：%s\n作者：%s\nbookId：%s\n本地文件 SHA-256：已记录"),
-                                            title ~= "" and title or book.book_id,
-                                            author ~= "" and author or _("未知"),
-                                            book.book_id
-                                        ))
-                                    end)
-                                end,
-                            }}
+        local function normalize_match(value)
+            return tostring(value or ""):lower():gsub("[%s%p]+", "")
+        end
+        local normalized_title = normalize_match(local_title)
+        local title_matches, author_matches = {}, {}
+        if normalized_title ~= "" then
+            local normalized_author = normalize_match(local_author)
+            for _, book in ipairs(all_books) do
+                if normalize_match(book.title) == normalized_title then
+                    title_matches[#title_matches + 1] = book
+                    if normalized_author ~= "" and normalize_match(book.author) == normalized_author then
+                        author_matches[#author_matches + 1] = book
+                    end
+                end
+            end
+        end
+        local suggested_book
+        if #title_matches == 1 then
+            suggested_book = title_matches[1]
+        elseif #author_matches == 1 then
+            suggested_book = author_matches[1]
+        end
+
+        local items = {}
+        if suggested_book then
+            items[#items + 1] = {
+                text = "★ " .. suggested_book.title,
+                mandatory = _("按当前本地书名匹配，请确认版本"),
+                book = suggested_book,
+                bold = true,
+            }
+        end
+        for _, book in ipairs(all_books) do
+            items[#items + 1] = {
+                text = book.title ~= "" and book.title or book.book_id,
+                mandatory = book.author ~= "" and book.author or nil,
+                book = book,
+            }
+        end
+
+        local picker
+        picker = Menu:new{
+            title = string.format(_("微信读书书架（%d 本）"), #all_books),
+            subtitle = _("选择与当前本地书籍对应的书名"),
+            item_table = items,
+            items_per_page = 12,
+            covers_fullscreen = true,
+            is_borderless = true,
+            onMenuSelect = function(menu, item)
+                local ok, bind_err = pcall(function()
+                    UIManager:close(menu)
+                    local book = item.book
+                    self:showInfo(_("正在验证书籍并保存绑定……"))
+                    self.api:getBookInfoAsync(book.book_id, function(info, info_err)
+                        local callback_ok, callback_err = pcall(function()
+                            if not info then
+                                self:showInfo(_("书籍信息验证失败：") .. tostring(info_err))
+                                return
+                            end
+                            local record = type(info.book) == "table" and info.book or info
+                            local returned_id = record.bookId or record.book_id
+                            if returned_id ~= nil and tostring(returned_id) ~= book.book_id then
+                                self:showInfo(_("Gateway 返回的 bookId 不一致，未绑定。"))
+                                return
+                            end
+                            local title = tostring(record.title or record.bookName or book.title or "")
+                            local author = tostring(record.author or book.author or "")
+                            self.settings:bindBook(position.file_path, {
+                                book_id = book.book_id,
+                                title = title,
+                                author = author,
+                                cover = record.cover or book.cover,
+                                file_size = identity.size,
+                                file_sha256 = identity.sha256,
+                                file_quick_sha256 = identity.quick_sha256,
+                                file_mtime = identity.mtime,
+                            })
+                            self:showInfo(string.format(
+                                _("绑定成功。\n书名：%s\n作者：%s\nbookId：%s\n本地文件 SHA-256：已记录"),
+                                title ~= "" and title or book.book_id,
+                                author ~= "" and author or _("未知"),
+                                book.book_id
+                            ))
+                        end)
+                        if not callback_ok then
+                            logger.err("WeReadSync: shelf bind completion failed", tostring(callback_err))
+                            self:showInfo(_("绑定失败：") .. tostring(callback_err))
                         end
-                        buttons[#buttons + 1] = {{
-                            text = _("取消"),
-                            callback = function() UIManager:close(picker) end,
-                        }}
-                        picker = ButtonDialog:new{
-                            title = string.format(_("选择与当前本地文件对应的微信读书书籍（%d 条）"), #matches),
-                            buttons = buttons,
-                        }
-                        UIManager:show(picker)
-                    end },
-            }},
+                    end)
+                end)
+                if not ok then
+                    logger.err("WeReadSync: shelf bind start failed", tostring(bind_err))
+                    self:showInfo(_("无法开始绑定：") .. tostring(bind_err))
+                end
+            end,
         }
-        UIManager:show(search_dialog)
-        search_dialog:onShowKeyboard()
+        UIManager:show(picker)
     end)
 end
 

@@ -22,7 +22,7 @@ api.requestAsync = function(_, api_name, params, callback)
     assert(api_name == "/shelf/sync")
     assert(type(params) == "table")
     callback({ data = { books = {
-        { bookId = "B2", title = "Z Book", author = "Author Z" },
+        { bookId = "B2", title = "Z Book", author = "Author Z", cover = "https://cover.example/B2.jpg" },
         { book_id = "B1", bookName = "A Book", authorName = "Author A" },
         { id = "B3", name = "M Book" },
         { title = "Missing ID" },
@@ -36,6 +36,7 @@ assert(#shelf.books == 3)
 assert(shelf.books[1].book_id == "B1" and shelf.books[1].title == "A Book")
 assert(shelf.books[2].book_id == "B3" and shelf.books[2].title == "M Book")
 assert(shelf.books[3].book_id == "B2" and shelf.books[3].author == "Author Z")
+assert(shelf.books[3].cover == "https://cover.example/B2.jpg")
 
 api.requestAsync = function(_, _, _, callback) callback({ data = { shelves = {} } }) end
 local invalid, invalid_err

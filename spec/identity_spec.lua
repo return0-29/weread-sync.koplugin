@@ -14,7 +14,7 @@ if type(io) ~= "table" or type(io.open) ~= "function" then
     return
 end
 
-local path = "D:/weread/test-runtime/identity-fixture.tmp"
+local path = (package.config:sub(1,1) == "/" and "/mnt/d/weread/test-runtime/identity-fixture.tmp" or "D:/weread/test-runtime/identity-fixture.tmp")
 local file = assert(io.open(path, "wb"))
 assert(file:write("same book content\n"))
 assert(file:close())

@@ -1,0 +1,306 @@
+-- Web Reader QR login with an isolated temporary Cookie jar.
+local QRMessage = require("ui/widget/qrmessage")
+local InputDialog = require("ui/widget/inputdialog")
+local UIManager = require("ui/uimanager")
+local Device = require("device")
+local Cookie = require("weread_sync/cookie")
+local Protocol = require("weread_sync/protocol")
+local Crypto = require("weread_sync/crypto")
+
+local ok_json, json = pcall(require, "json")
+if not ok_json then ok_json, json = pcall(require, "rapidjson") end
+
+local QRLogin = {}
+QRLogin.__index = QRLogin
+
+local BASE = "https://weread.qq.com"
+local SKILLS_PAGE = BASE .. "/r/weread-skills"
+local LOGIN_UID = BASE .. "/api/auth/getLoginUid"
+local LOGIN_INFO = BASE .. "/api/auth/getLoginInfo"
+local SESSION_SECONDS = 300
+
+local function decode(text)
+    if not ok_json then error("JSON module unavailable") end
+    if json.decode then return json.decode(text) end
+    return json:decode(text)
+end
+
+local function encode_error(err)
+    return tostring(err or "Unknown error"):gsub("[%c]+", " "):sub(1, 240)
+end
+
+function QRLogin:new(host, client, settings)
+    return setmetatable({
+        host = host,
+        client = client,
+        settings = settings,
+        generation = 0,
+        started_at = nil,
+        uid = nil,
+        login_cookies = nil,
+        qr_dialog = nil,
+        otp_dialog = nil,
+        busy = false,
+        programmatic_close = false,
+    }, self)
+end
+
+function QRLogin:_message(message)
+    self.host:showInfo(message)
+end
+
+function QRLogin:cancel()
+    self.generation = self.generation + 1
+    self.uid = nil
+    self.login_cookies = nil
+    self.started_at = nil
+    self.busy = false
+    if self.qr_dialog then
+        local dialog = self.qr_dialog
+        self.qr_dialog = nil
+        self.programmatic_close = true
+        UIManager:close(dialog)
+        self.programmatic_close = false
+    end
+    if self.otp_dialog then
+        local dialog = self.otp_dialog
+        self.otp_dialog = nil
+        UIManager:close(dialog)
+    end
+end
+
+function QRLogin:_request_json(url, options, generation, callback)
+    options = options or {}
+    options.cookie_jar = self.login_cookies
+    options.persist_cookies = false
+    self.client:requestAsync(url, options, function(body, err, code, _headers, _final_url, cookies)
+        if generation ~= self.generation then return end
+        if type(cookies) == "table" then self.login_cookies = cookies end
+        if not body then
+            callback(nil, err or ("HTTP " .. tostring(code)))
+            return
+        end
+        if not code or code < 200 or code >= 300 then
+            callback(nil, "HTTP " .. tostring(code))
+            return
+        end
+        local ok, data = pcall(decode, body)
+        if not ok or type(data) ~= "table" then
+            callback(nil, "Invalid JSON response")
+            return
+        end
+        callback(data)
+    end)
+end
+
+function QRLogin:start()
+    self:cancel()
+    local generation = self.generation
+    self.started_at = os.time()
+
+    local fingerprint = self.settings:get("web_fingerprint", "")
+    if fingerprint == "" then
+        fingerprint = Crypto.md5_hex(
+            tostring(os.time()) .. ":" .. tostring(math.random()) .. ":" .. tostring({})
+        )
+        self.settings:set("web_fingerprint", fingerprint)
+    end
+
+    -- Never send the previously saved account Cookie jar during a new login.
+    self.login_cookies = { wr_fp = fingerprint }
+    self.client:requestAsync(SKILLS_PAGE, {
+        method = "GET",
+        follow_redirects = true,
+        max_redirects = 5,
+        referer = BASE .. "/",
+        accept = "text/html,application/xhtml+xml,*/*",
+        timeout = 8,
+        cookie_jar = self.login_cookies,
+        persist_cookies = false,
+    }, function(body, err, code, _headers, _final_url, cookies)
+        if generation ~= self.generation then return end
+        if type(cookies) == "table" then self.login_cookies = cookies end
+        if not body or not code or code < 200 or code >= 300 then
+            self.login_cookies = nil
+            self:_message(_("无法打开微信读书登录页面：") .. encode_error(err or ("HTTP " .. tostring(code))))
+            return
+        end
+        self:_begin_uid(generation)
+    end)
+end
+
+function QRLogin:_begin_uid(generation)
+    self:_request_json(LOGIN_UID, {
+        method = "GET",
+        referer = SKILLS_PAGE,
+        accept = "application/json, text/plain, */*",
+        timeout = 8,
+    }, generation, function(data, err)
+        if not data then
+            self.login_cookies = nil
+            self:_message(_("获取扫码登录 UID 失败：") .. encode_error(err))
+            return
+        end
+        if type(data.uid) ~= "string" or data.uid == "" then
+            self.login_cookies = nil
+            self:_message(_("微信读书没有返回有效的登录 UID。"))
+            return
+        end
+        self.uid = data.uid
+        self:_show_qr(generation)
+    end)
+end
+
+function QRLogin:_show_qr(generation)
+    local size = math.floor(math.min(Device.screen:getWidth(), Device.screen:getHeight()) * 0.72)
+    local dialog
+    dialog = QRMessage:new{
+        text = BASE .. "/web/confirm?uid=" .. Protocol.urlencode(self.uid),
+        width = size,
+        height = size,
+        scale_factor = 0.9,
+        dismiss_callback = function()
+            if self.qr_dialog == dialog then self.qr_dialog = nil end
+            if not self.programmatic_close and generation == self.generation then
+                self:cancel()
+                self:_message(_("已取消微信读书扫码登录。"))
+            end
+        end,
+    }
+    self.qr_dialog = dialog
+    UIManager:show(dialog)
+    UIManager:scheduleIn(0.5, function()
+        if generation == self.generation then self:_poll(generation, nil) end
+    end)
+end
+
+function QRLogin:_schedule_poll(generation)
+    if generation ~= self.generation or not self.qr_dialog then return end
+    UIManager:scheduleIn(1.5, function()
+        if generation == self.generation then self:_poll(generation, nil) end
+    end)
+end
+
+function QRLogin:_poll(generation, otp)
+    if generation ~= self.generation or self.busy then return end
+    if os.time() - (self.started_at or os.time()) > SESSION_SECONDS then
+        self:cancel()
+        self:_message(_("二维码已过期，请重新发起扫码登录。"))
+        return
+    end
+    self.busy = true
+    local url = LOGIN_INFO .. "?uid=" .. Protocol.urlencode(self.uid) .. "&otp="
+        .. Protocol.urlencode(otp or "")
+    self:_request_json(url, {
+        method = "GET",
+        referer = SKILLS_PAGE,
+        accept = "application/json, text/plain, */*",
+        timeout = 8,
+    }, generation, function(data, err)
+        self.busy = false
+        if generation ~= self.generation then return end
+        if not data then
+            self:_schedule_poll(generation)
+            return
+        end
+        if data.succeed == true then
+            self:_complete(data, generation)
+            return
+        end
+        local code = tostring(data.logicCode or "")
+        if code == "NEED_OTP" then
+            self:_show_otp(generation, nil)
+        elseif code == "LOGIN_TIMEOUT" or code == "OTP_EXPIRED" then
+            self:cancel()
+            self:_message(_("登录凭证已过期，请重新扫码。"))
+        elseif code == "OTP_NOT_MATCH" then
+            self:_show_otp(generation, _("验证码不正确，请重新输入。"))
+        else
+            self:_schedule_poll(generation)
+        end
+    end)
+end
+
+function QRLogin:_show_otp(generation, error_message)
+    if self.qr_dialog then
+        local qr = self.qr_dialog
+        self.qr_dialog = nil
+        self.programmatic_close = true
+        UIManager:close(qr)
+        self.programmatic_close = false
+    end
+    local dialog
+    dialog = InputDialog:new{
+        title = _("微信读书验证码"),
+        input = "",
+        input_type = "text",
+        description = (error_message and (error_message .. "\n\n") or "")
+            .. _("请输入手机微信读书页面显示的四位验证码。"),
+        buttons = {{
+            {
+                text = _("取消"),
+                id = "close",
+                callback = function()
+                    UIManager:close(dialog)
+                    self.otp_dialog = nil
+                    self:cancel()
+                end,
+            },
+            {
+                text = _("验证"),
+                is_enter_default = true,
+                callback = function()
+                    local otp = tostring(dialog:getInputText() or ""):gsub("%s+", "")
+                    if not otp:match("^%d%d%d%d$") then
+                        self:_message(_("验证码必须是四位数字。"))
+                        return
+                    end
+                    UIManager:close(dialog)
+                    self.otp_dialog = nil
+                    self:_poll(generation, otp)
+                end,
+            },
+        }},
+    }
+    self.otp_dialog = dialog
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+function QRLogin:_complete(result, generation)
+    if generation ~= self.generation then return end
+    if self.qr_dialog then
+        local qr = self.qr_dialog
+        self.qr_dialog = nil
+        self.programmatic_close = true
+        UIManager:close(qr)
+        self.programmatic_close = false
+    end
+    local vid = tostring(result.webLoginVid or "")
+    local skey = tostring(result.accessToken or "")
+    local refresh = tostring(result.refreshToken or "")
+    if vid == "" or skey == "" then
+        self:cancel()
+        self:_message(_("登录成功响应缺少必要的会话凭证，无法保存登录状态。"))
+        return
+    end
+
+    -- Replace the old account only after the new QR session is authenticated.
+    local cookies = Cookie.merge(self.login_cookies or {}, {})
+    cookies.wr_vid = vid
+    cookies.wr_skey = skey
+    cookies.wr_ql = "0"
+    if refresh ~= "" then cookies.wr_rt = Protocol.urlencode(refresh) end
+    self.settings:setWebCookies(cookies)
+    self.settings:set("web_account", {
+        user_vid = vid,
+        login_method = "qr",
+        login_time = os.time(),
+    })
+    self.uid = nil
+    self.login_cookies = nil
+    self.started_at = nil
+    self.host:showInfo(_("微信读书 Web Reader 扫码登录成功。\n登录 Cookie 已保存在本机，与 Skill API Key 分开存储。"))
+end
+
+return QRLogin

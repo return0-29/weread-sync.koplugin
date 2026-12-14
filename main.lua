@@ -1,0 +1,680 @@
+
+local WidgetContainer = require("ui/widget/container/widgetcontainer")
+local InfoMessage = require("ui/widget/infomessage")
+local ButtonDialog = require("ui/widget/buttondialog")
+local InputDialog = require("ui/widget/inputdialog")
+local UIManager = require("ui/uimanager")
+local Settings = require("weread_sync/settings")
+local API = require("weread_sync/api")
+local Position = require("weread_sync/position")
+local Cookie = require("weread_sync/cookie")
+local WebClient = require("weread_sync/web_client")
+local QRLogin = require("weread_sync/qr_login")
+local ReaderContext = require("weread_sync/reader_context")
+local Uploader = require("weread_sync/uploader")
+local SyncManager = require("weread_sync/sync_manager")
+local Identity = require("weread_sync/identity")
+
+local WeReadSync = WidgetContainer:extend{
+    name = "weread_sync",
+}
+
+function WeReadSync:init()
+    self.settings = Settings:new()
+    self.api = API:new({ settings = self.settings, timeout = 8 })
+    self.web_client = WebClient:new(self.settings, { timeout = 8 })
+    self.qr_login = QRLogin:new(self, self.web_client, self.settings)
+    self.reader_context = ReaderContext:new(self.api, self.web_client)
+    self.uploader = Uploader:new(self.reader_context, self.web_client)
+    self.sync_manager = SyncManager:new(self.settings, self.reader_context, self.uploader, {
+        tolerance = 0.5,
+        identity = Identity,
+    })
+    self.ui.menu:registerToMainMenu(self)
+end
+
+function WeReadSync:showInfo(message)
+    UIManager:show(InfoMessage:new{ text = message })
+end
+
+function WeReadSync:configureApiKey()
+    local dialog
+    dialog = InputDialog:new{
+        title = _("微信读书 Skill API Key"),
+        input = self.settings:get("api_key", ""),
+        input_hint = _("粘贴从微信读书 Skill 获取的 API Key"),
+        text_type = "password",
+        buttons = {{
+            {
+                text = _("取消"),
+                id = "close",
+                callback = function() UIManager:close(dialog) end,
+            },
+            {
+                text = _("保存"),
+                is_enter_default = true,
+                callback = function()
+                    local key = dialog:getInputText():gsub("^%s+", ""):gsub("%s+$", "")
+                    self.settings:setApiKey(key)
+                    UIManager:close(dialog)
+                    self:showInfo(key ~= "" and _("API Key 已保存在本机。") or _("API Key 已清空。"))
+                end,
+            },
+        }},
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+function WeReadSync:showLocalProgress()
+    local position, err = Position.fromUI(self.ui)
+    if not position then
+        self:showInfo(_("无法读取本地进度：") .. tostring(err))
+        return
+    end
+    self:showInfo(string.format(
+        _("本地进度：%.2f%%\n页码：%d / %d"),
+        position.percent, position.current_page, position.total_pages
+    ))
+end
+
+function WeReadSync:bindCurrentBookFromShelf()
+    if self.settings:get("api_key", "") == "" then
+        self:showInfo(_("请先设置微信读书 Skill API Key。"))
+        return
+    end
+    local position, position_err = Position.fromUI(self.ui)
+    if not position or type(position.file_path) ~= "string" or position.file_path == "" then
+        self:showInfo(_("无法读取当前本地书籍：") .. tostring(position_err or "document_path_unavailable"))
+        return
+    end
+
+    self:showInfo(_("正在计算本地书籍 SHA-256 并读取微信读书书架……"))
+    local identity, identity_err = Identity.fromFile(position.file_path)
+    if not identity then
+        self:showInfo(_("无法建立本地书籍指纹：") .. tostring(identity_err))
+        return
+    end
+
+    self.api:getShelfAsync(function(shelf, shelf_err)
+        if not shelf then
+            self:showInfo(_("读取微信读书书架失败：") .. tostring(shelf_err))
+            return
+        end
+        local all_books = shelf.books or {}
+        if #all_books == 0 then
+            self:showInfo(_("微信读书书架没有返回可绑定的书籍记录。"))
+            return
+        end
+
+        local search_dialog
+        search_dialog = InputDialog:new{
+            title = string.format(_("从微信读书书架选择（共 %d 本）"), #all_books),
+            input = "",
+            input_hint = _("输入书名或作者关键词；留空显示前 24 本"),
+            buttons = {{
+                { text = _("取消"), id = "close",
+                    callback = function() UIManager:close(search_dialog) end },
+                { text = _("搜索书架"), is_enter_default = true,
+                    callback = function()
+                        local query = tostring(search_dialog:getInputText() or "")
+                            :gsub("^%s+", ""):gsub("%s+$", ""):lower()
+                        UIManager:close(search_dialog)
+                        local matches = {}
+                        for _, book in ipairs(all_books) do
+                            local haystack = (book.title .. " " .. book.author .. " " .. book.book_id):lower()
+                            if query == "" or haystack:find(query, 1, true) then
+                                matches[#matches + 1] = book
+                            end
+                        end
+                        if #matches == 0 then
+                            self:showInfo(_("没有找到匹配的书籍，请重新绑定并尝试其他关键词。"))
+                            return
+                        end
+                        if #matches > 24 then
+                            self:showInfo(string.format(
+                                _("匹配到 %d 本书，结果过多。请使用更具体的书名或作者关键词。"), #matches
+                            ))
+                            return
+                        end
+
+                        local picker
+                        local buttons = {}
+                        for _, book in ipairs(matches) do
+                            local label = book.title ~= "" and book.title or book.book_id
+                            if book.author ~= "" then label = label .. " — " .. book.author end
+                            buttons[#buttons + 1] = {{
+                                text = label,
+                                callback = function()
+                                    UIManager:close(picker)
+                                    self:showInfo(_("正在验证书籍并保存绑定……"))
+                                    self.api:getBookInfoAsync(book.book_id, function(info, info_err)
+                                        if not info then
+                                            self:showInfo(_("书籍信息验证失败：") .. tostring(info_err))
+                                            return
+                                        end
+                                        local record = type(info.book) == "table" and info.book or info
+                                        local returned_id = record.bookId or record.book_id
+                                        if returned_id ~= nil and tostring(returned_id) ~= book.book_id then
+                                            self:showInfo(_("Gateway 返回的 bookId 不一致，未绑定。"))
+                                            return
+                                        end
+                                        local title = tostring(record.title or record.bookName or book.title or "")
+                                        local author = tostring(record.author or book.author or "")
+                                        self.settings:bindBook(position.file_path, {
+                                            book_id = book.book_id,
+                                            title = title,
+                                            author = author,
+                                            file_size = identity.size,
+                                            file_sha256 = identity.sha256,
+                                            file_quick_sha256 = identity.quick_sha256,
+                                            file_mtime = identity.mtime,
+                                        })
+                                        self:showInfo(string.format(
+                                            _("绑定成功。\n书名：%s\n作者：%s\nbookId：%s\n本地文件 SHA-256：已记录"),
+                                            title ~= "" and title or book.book_id,
+                                            author ~= "" and author or _("未知"),
+                                            book.book_id
+                                        ))
+                                    end)
+                                end,
+                            }}
+                        end
+                        buttons[#buttons + 1] = {{
+                            text = _("取消"),
+                            callback = function() UIManager:close(picker) end,
+                        }}
+                        picker = ButtonDialog:new{
+                            title = string.format(_("选择与当前本地文件对应的微信读书书籍（%d 条）"), #matches),
+                            buttons = buttons,
+                        }
+                        UIManager:show(picker)
+                    end },
+            }},
+        }
+        UIManager:show(search_dialog)
+        search_dialog:onShowKeyboard()
+    end)
+end
+
+function WeReadSync:bindCurrentBook()
+    if self.settings:get("api_key", "") == "" then
+        self:showInfo(_("请先设置微信读书 Skill API Key。"))
+        return
+    end
+    local position, position_err = Position.fromUI(self.ui)
+    if not position then
+        self:showInfo(_("无法读取当前本地书籍：") .. tostring(position_err))
+        return
+    end
+    if type(position.file_path) ~= "string" or position.file_path == "" then
+        self:showInfo(_("当前文档没有可用于绑定的文件路径。"))
+        return
+    end
+
+    local existing = self.settings:getBookBinding(position.file_path)
+    local dialog
+    dialog = InputDialog:new{
+        title = existing and _("重新绑定当前书籍") or _("绑定当前书籍"),
+        input = existing and tostring(existing.book_id or "") or "",
+        input_hint = _("输入微信读书 bookId"),
+        buttons = {{
+            {
+                text = _("取消"),
+                id = "close",
+                callback = function() UIManager:close(dialog) end,
+            },
+            {
+                text = _("查询并绑定"),
+                is_enter_default = true,
+                callback = function()
+                    local book_id = tostring(dialog:getInputText() or "")
+                        :gsub("^%s+", ""):gsub("%s+$", "")
+                    if book_id == "" then
+                        self:showInfo(_("bookId 不能为空。"))
+                        return
+                    end
+                    UIManager:close(dialog)
+                    self:showInfo(_("正在通过官方 Gateway 验证书籍信息……"))
+                    self.api:getBookInfoAsync(book_id, function(book, err)
+                        if not book then
+                            self:showInfo(_("书籍查询失败：") .. tostring(err))
+                            return
+                        end
+                        local record = type(book.book) == "table" and book.book or book
+                        local returned_id = record.bookId or record.book_id
+                        if returned_id ~= nil and tostring(returned_id) ~= book_id then
+                            self:showInfo(_("Gateway 返回的 bookId 与输入值不一致，未绑定。"))
+                            return
+                        end
+                        local title = tostring(record.title or record.bookName or "")
+                        local author = tostring(record.author or "")
+                        self.settings:bindBook(position.file_path, {
+                            book_id = book_id,
+                            title = title,
+                            author = author,
+                        })
+                        self:showInfo(string.format(
+                            _("绑定成功。\n书名：%s\n作者：%s\nbookId：%s"),
+                            title ~= "" and title or book_id,
+                            author ~= "" and author or _("未知"),
+                            book_id
+                        ))
+                    end)
+                end,
+            },
+        }},
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+function WeReadSync:unbindCurrentBook()
+    local position, position_err = Position.fromUI(self.ui)
+    if not position then
+        self:showInfo(_("无法读取当前本地书籍：") .. tostring(position_err))
+        return
+    end
+    local binding = self.settings:getBookBinding(position.file_path)
+    if not binding then
+        self:showInfo(_("当前本地书籍尚未绑定。"))
+        return
+    end
+
+    local dialog
+    dialog = ButtonDialog:new{
+        title = string.format(
+            _("确定解除当前书籍绑定？\n%s\nbookId：%s"),
+            tostring(binding.title or position.file_path),
+            tostring(binding.book_id or "")
+        ),
+        buttons = {
+            {{
+                text = _("解除绑定"),
+                callback = function()
+                    UIManager:close(dialog)
+                    self.settings:unbindBook(position.file_path)
+                    self:showInfo(_("当前本地书籍已解除绑定。"))
+                end,
+            }},
+            {{
+                text = _("取消"),
+                callback = function() UIManager:close(dialog) end,
+            }},
+        },
+    }
+    UIManager:show(dialog)
+end
+
+function WeReadSync:showSyncChoiceDialog(snapshot)
+    local dialog
+    local has_web_login = Cookie.hasLogin(self.settings:getWebCookies())
+    local function resolve(choice)
+        UIManager:close(dialog)
+        self.sync_manager:resolve(self.ui, snapshot, choice, function(result, err)
+            if not result then
+                self:showInfo(_("同步操作失败：") .. tostring(err))
+                return
+            end
+            if result.action == "uploaded" then
+                self:showInfo(string.format(
+                    _("已选择本地进度，微信读书已接受上报。\n本地进度：%.2f%%\n阅读时长 rt：0"),
+                    result.percent
+                ))
+            elseif result.action == "downloaded" then
+                self:showInfo(string.format(
+                    _("已跳转到微信读书云端进度：%.2f%%。"),
+                    result.percent
+                ))
+            else
+                self:showInfo(_("已暂不处理，本地和云端进度均未修改。"))
+            end
+        end)
+    end
+
+    local buttons = {}
+    if snapshot.cloud_progress_available then
+        buttons[#buttons + 1] = {{
+            text = string.format(_("使用云端进度（%.2f%%）"),
+                snapshot.cloud_position_percent or snapshot.cloud_percent),
+            callback = function() resolve("use_cloud") end,
+        }}
+    end
+    buttons[#buttons + 1] = {{
+        text = string.format(_("使用本地进度（%.2f%%）并上传"), snapshot.local_position.percent),
+        enabled = has_web_login,
+        callback = function() resolve("use_local") end,
+    }}
+    buttons[#buttons + 1] = {{
+        text = _("暂不处理"),
+        callback = function() resolve("cancel") end,
+    }}
+
+    local title
+    if snapshot.cloud_progress_available then
+        title = string.format(
+            _("检测到进度差异。\n本地：%.2f%%\n云端：%.2f%%\n差值：%+.2f 个百分点"),
+            snapshot.local_position.percent,
+            snapshot.cloud_position_percent or snapshot.cloud_percent,
+            snapshot.delta
+        )
+    else
+        title = string.format(
+            _("微信读书暂无云端阅读进度。\n当前本地进度：%.2f%%\n可选择上传本地进度。"),
+            snapshot.local_position.percent
+        )
+    end
+    if not has_web_login then
+        title = title .. "\n" .. _("本地上传选项需要先完成 Web Reader 扫码登录。")
+    end
+    dialog = ButtonDialog:new{
+        title = title,
+        buttons = buttons,
+    }
+    UIManager:show(dialog)
+end
+
+function WeReadSync:syncCurrentBook()
+    if self.settings:get("api_key", "") == "" then
+        self:showInfo(_("请先设置微信读书 Skill API Key。"))
+        return
+    end
+    self:showInfo(_("正在检查当前书籍绑定和云端进度……"))
+    self.sync_manager:inspect(self.ui, function(snapshot, err)
+        if not snapshot then
+            self:showInfo(_("同步检查失败：") .. tostring(err))
+            return
+        end
+        if snapshot.status == "unbound" then
+            self:showInfo(_("当前本地书籍尚未绑定微信读书书籍，请先从微信读书书架选择并绑定。"))
+            return
+        end
+        if snapshot.status == "file_changed" then
+            self:showInfo(_("检测到当前路径下的书籍文件内容与绑定时不同。为防止把进度同步到错误书籍，请重新绑定当前文件。"))
+            return
+        end
+        if snapshot.status == "same" then
+            self:showInfo(string.format(
+                _("本地与云端进度差异不超过 %.2f 个百分点，无需同步。\n本地：%.2f%%\n云端：%.2f%%"),
+                snapshot.tolerance,
+                snapshot.local_position.percent,
+                snapshot.cloud_position_percent or snapshot.cloud_percent
+            ))
+            return
+        end
+        self:showSyncChoiceDialog(snapshot)
+    end)
+end
+
+function WeReadSync:testGateway()
+    if self.settings:get("api_key", "") == "" then
+        self:showInfo(_("请先设置微信读书 Skill API Key。"))
+        return
+    end
+    self:showInfo(_("正在连接微信读书官方 Gateway……"))
+    self.api:requestAsync("/shelf/sync", {}, function(shelf, err)
+        if not shelf then
+            self:showInfo(_("连接失败：") .. tostring(err))
+            return
+        end
+        local body = shelf.data or shelf.result or shelf
+        local books = type(body.books) == "table" and #body.books or 0
+        local albums = type(body.albums) == "table" and #body.albums or 0
+        self:showInfo(string.format(
+            _("连接成功。电子书 %d 本，有声书/专辑 %d 个。"),
+            books, albums
+        ))
+    end)
+end
+
+function WeReadSync:testCloudProgress()
+    if self.settings:get("api_key", "") == "" then
+        self:showInfo(_("请先设置微信读书 Skill API Key。"))
+        return
+    end
+    local dialog
+    dialog = InputDialog:new{
+        title = _("测试官方云端进度读取"),
+        input = "",
+        input_hint = _("输入微信读书 bookId"),
+        buttons = {{
+            {
+                text = _("取消"),
+                id = "close",
+                callback = function() UIManager:close(dialog) end,
+            },
+            {
+                text = _("读取"),
+                is_enter_default = true,
+                callback = function()
+                    local book_id = tostring(dialog:getInputText() or "")
+                        :gsub("^%s+", ""):gsub("%s+$", "")
+                    if book_id == "" then
+                        self:showInfo(_("bookId 不能为空。"))
+                        return
+                    end
+                    UIManager:close(dialog)
+                    self:showInfo(_("正在通过官方 Gateway 读取章节目录和云端进度……"))
+                    self.reader_context:fetchCloud(book_id, function(context, err, diagnostics)
+                        if not context then
+                            self:showInfo(_("官方云端读取失败：\\n") .. tostring(err))
+                            return
+                        end
+                        local progress_text = context.cloud_progress_available
+                            and string.format("%.0f%%", context.percent) or _("暂无阅读进度")
+                        local chapter_text = context.chapter_title
+                            or tostring(context.chapter_uid or _("未知"))
+                        self:showInfo(string.format(
+                            _("官方接口读取成功。\\n章节目录：%d 章\\n云端进度：%s\\n当前章节：%s\\n无需 Web Reader 登录。"),
+                            #(context.chapters or {}),
+                            progress_text,
+                            chapter_text
+                        ))
+                    end)
+                end,
+            },
+        }},
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+function WeReadSync:testReaderContext()
+    if self.settings:get("api_key", "") == "" then
+        self:showInfo(_("请先设置微信读书 Skill API Key。"))
+        return
+    end
+    if not Cookie.hasLogin(self.settings:getWebCookies()) then
+        self:showInfo(_("请先完成 Web Reader 扫码登录。"))
+        return
+    end
+    local dialog
+    dialog = InputDialog:new{
+        title = _("测试 Reader Context"),
+        input = "",
+        input_hint = _("输入微信读书 bookId"),
+        buttons = {{
+            {
+                text = _("取消"),
+                id = "close",
+                callback = function() UIManager:close(dialog) end,
+            },
+            {
+                text = _("获取上下文"),
+                is_enter_default = true,
+                callback = function()
+                    local book_id = tostring(dialog:getInputText() or "")
+                        :gsub("^%s+", ""):gsub("%s+$", "")
+                    if book_id == "" then
+                        self:showInfo(_("bookId 不能为空。"))
+                        return
+                    end
+                    UIManager:close(dialog)
+                    self:showInfo(_("正在读取官方章节目录、云端进度和 Reader 会话信息……"))
+                    self.reader_context:fetch(book_id, function(context, err)
+                        if not context then
+                            self:showInfo(_("Reader Context 获取失败：\n") .. tostring(err))
+                            return
+                        end
+                        local chapter_count = #(context.chapters or {})
+                        local progress_text = context.cloud_progress_available
+                            and string.format("%.2f%%", context.percent) or _("不可用")
+                        local chapter_text = context.chapter_title or tostring(context.chapter_uid or _("未知"))
+                        self:showInfo(string.format(
+                            _("Reader Context 获取成功。\n书籍：%s\n章节目录：%d 章\n云端进度：%s\n当前章节：%s\npsvts：%s\n上传 token：%s"),
+                            tostring(context.title or book_id),
+                            chapter_count,
+                            progress_text,
+                            chapter_text,
+                            context.psvts and _("已取得") or _("缺失"),
+                            context.token and _("已取得") or _("使用协议默认值")
+                        ))
+                    end)
+                end,
+            },
+        }},
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+function WeReadSync:testProgressUpload()
+    if self.settings:get("api_key", "") == "" then
+        self:showInfo(_("请先设置微信读书 Skill API Key。"))
+        return
+    end
+    if not Cookie.hasLogin(self.settings:getWebCookies()) then
+        self:showInfo(_("请先完成 Web Reader 扫码登录。"))
+        return
+    end
+    local position, position_err = Position.fromUI(self.ui)
+    if not position then
+        self:showInfo(_("无法读取当前本地进度：") .. tostring(position_err))
+        return
+    end
+    local dialog
+    dialog = InputDialog:new{
+        title = _("测试上传当前阅读进度"),
+        input = "",
+        input_hint = _("输入与当前本地书籍对应的微信读书 bookId"),
+        buttons = {{
+            { text = _("取消"), id = "close",
+                callback = function() UIManager:close(dialog) end },
+            { text = _("上传"), is_enter_default = true,
+                callback = function()
+                    local book_id = tostring(dialog:getInputText() or "")
+                        :gsub("^%s+", ""):gsub("%s+$", "")
+                    if book_id == "" then
+                        self:showInfo(_("bookId 不能为空。"))
+                        return
+                    end
+                    UIManager:close(dialog)
+                    self:showInfo(string.format(
+                        _("正在上传当前进度：%.2f%%。阅读时长 rt 固定为 0。"),
+                        position.percent
+                    ))
+                    self.uploader:upload(book_id, position, function(result, err)
+                        if not result then
+                            self:showInfo(_("上传失败：") .. tostring(err))
+                            return
+                        end
+                        self:showInfo(string.format(
+                            _("微信读书已接受进度上报。\n书籍：%s\n本地进度：%.2f%%\n阅读时长 rt：0"),
+                            book_id, result.progress or position.percent
+                        ))
+                    end)
+                end },
+        }},
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+function WeReadSync:showWebSessionStatus()
+    local cookies = self.settings:getWebCookies()
+    if Cookie.hasLogin(cookies) then
+        self:showInfo(_("Web Reader 登录凭据已保存在本机。\nCookie 与 Skill API Key 分开保存。"))
+    else
+        self:showInfo(_("尚未完成 Web Reader 扫码登录。\nSkill API Key 不代表已登录 Web Reader。"))
+    end
+end
+
+function WeReadSync:addToMainMenu(menu_items)
+    menu_items.weread_sync = {
+        text = _("微信读书进度同步"),
+        sorting_hint = "tools",
+        sub_item_table = {
+            {
+                text = _("设置 Skill API Key"),
+                callback = function() self:configureApiKey() end,
+            },
+            {
+                text = _("测试微信读书连接"),
+                callback = function() self:testGateway() end,
+            },
+            {
+                text = _("扫码登录 Web Reader"),
+                callback = function() self.qr_login:start() end,
+            },
+            {
+                text = _("取消 Web Reader 登录"),
+                callback = function()
+                    self.qr_login:cancel()
+                    self:showInfo(_("已取消当前扫码登录流程。"))
+                end,
+            },
+            {
+                text = _("查看 Web Reader 登录状态"),
+                callback = function() self:showWebSessionStatus() end,
+            },
+            {
+                text = _("测试官方云端进度读取"),
+                callback = function() self:testCloudProgress() end,
+            },
+            {
+                text = _("测试 Reader Context（上传准备）"),
+                callback = function() self:testReaderContext() end,
+            },
+            {
+                text = _("测试上传当前阅读进度（rt=0）"),
+                callback = function() self:testProgressUpload() end,
+            },
+            {
+                text = _("从微信读书书架选择并绑定当前书籍"),
+                callback = function() self:bindCurrentBookFromShelf() end,
+            },
+            {
+                text = _("手动输入 bookId 绑定（备用）"),
+                callback = function() self:bindCurrentBook() end,
+            },
+            {
+                text = _("解除当前书籍绑定"),
+                callback = function() self:unbindCurrentBook() end,
+            },
+            {
+                text = _("手动同步当前书籍"),
+                callback = function() self:syncCurrentBook() end,
+            },
+
+            {
+                text = _("查看当前本地进度"),
+                callback = function() self:showLocalProgress() end,
+            },
+            {
+                text = _("当前开发状态"),
+                callback = function()
+                    local configured = self.settings:get("api_key", "") ~= ""
+                    local web_logged_in = Cookie.hasLogin(self.settings:getWebCookies())
+                    self:showInfo(
+                        _("已完成：官方 Gateway 读取、Reader Context、进度上传代码、书籍绑定、手动冲突处理和后台 HTTP。\n")
+                        .. _("Skill API Key：") .. (configured and _("已设置") or _("未设置"))
+                        .. _("\nWeb Reader：") .. (web_logged_in and _("已保存登录凭据") or _("未登录"))
+                        .. _("\n尚未完成：扫码登录实机验证、真实 Reader Context/上传验证、完整身份校验和自动同步。")
+                    )
+                end,
+            },
+        },
+    }
+end
+
+return WeReadSync

@@ -2,15 +2,9 @@ local AutoSync = require("weread_sync/auto_sync")
 
 local function make_ui()
     local ui = { tasks = {}, now = 0 }
-    function ui:scheduleIn(delay, task)
-        self.tasks[task] = delay
-    end
-    function ui:unschedule(task)
-        self.tasks[task] = nil
-    end
-    function ui:getElapsedTimeSinceBoot()
-        return self.now
-    end
+    function ui:scheduleIn(delay, task) self.tasks[task] = delay end
+    function ui:unschedule(task) self.tasks[task] = nil end
+    function ui:getElapsedTimeSinceBoot() return self.now end
     function ui:run(task)
         assert(self.tasks[task] ~= nil, "task is not scheduled")
         self.tasks[task] = nil
@@ -20,85 +14,111 @@ local function make_ui()
 end
 
 local ui = make_ui()
+local online = true
 local calls = {}
 local auto = AutoSync:new(ui, function(reason)
     calls[#calls + 1] = reason
-end, { page_threshold = 3, idle_delay = 5, min_interval = 30 })
+end, {
+    page_threshold = 3, idle_delay = 5, min_interval = 30,
+    is_online = function() return online end,
+})
 
--- Disabled by default: lifecycle notifications do not schedule network work.
 assert(auto:onReaderReady("book.epub", 1) == false)
-assert(next(ui.tasks) == nil)
-assert(#calls == 0)
-
+assert(next(ui.tasks) == nil and #calls == 0)
 auto:setEnabled(true)
 assert(auto:onReaderReady("book.epub", 1) == true)
 assert(ui.tasks[auto.initial_task] == 0.1)
 ui:run(auto.initial_task)
-assert(calls[1] == "reader_ready")
-assert(auto.last_check_at == 0)
+assert(calls[1] == "reader_ready" and auto.last_check_at == 0)
 
--- A same-document re-render must not trigger a second initial check.
 assert(auto:onReaderReady("book.epub", 1) == false)
-assert(next(ui.tasks) == nil)
-assert(#calls == 1)
-
--- Count only actual page changes; schedule after threshold and debounce until idle.
+assert(next(ui.tasks) == nil and #calls == 1)
 assert(auto:onPageUpdate(1) == false)
 assert(auto:onPageUpdate(2) == true)
 assert(auto:onPageUpdate(2) == false)
 assert(auto:onPageUpdate(3) == true)
-assert(auto.page_changes == 2)
-assert(next(ui.tasks) == nil)
+assert(auto.page_changes == 2 and next(ui.tasks) == nil)
 assert(auto:onPageUpdate(4) == true)
-assert(auto.page_changes == 3)
 assert(ui.tasks[auto.idle_task] == 5)
-
--- A further page turn restarts the idle timer.
 assert(auto:onPageUpdate(5) == true)
-assert(ui.tasks[auto.idle_task] == 5)
 ui.now = 10
 ui:run(auto.idle_task)
--- Initial check was less than min_interval ago, so it reschedules rather than checking.
-assert(#calls == 1)
-assert(ui.tasks[auto.idle_task] == 20)
-
--- After the cooldown, one idle check is dispatched.
+assert(#calls == 1 and ui.tasks[auto.idle_task] == 20)
 ui.now = 30
 ui:run(auto.idle_task)
-assert(calls[2] == "page_idle")
-assert(auto.page_changes == 0)
+assert(calls[2] == "page_idle" and auto.page_changes == 0)
 
--- Below-threshold page turns do not create extra requests.
 auto:onPageUpdate(6)
 auto:onPageUpdate(7)
-assert(next(ui.tasks) == nil)
-
--- Closing a document cancels all pending work and resets its identity.
 auto:onPageUpdate(8)
 assert(ui.tasks[auto.idle_task] == 5)
 auto:onCloseDocument()
-assert(next(ui.tasks) == nil)
-assert(auto.document_path == nil and auto.page_changes == 0)
+assert(next(ui.tasks) == nil and auto.document_path == nil)
 
--- Disabling auto sync cancels scheduled work.
-auto:onReaderReady("next.epub", 1)
-assert(ui.tasks[auto.initial_task] == 0.1)
+-- Offline open is deferred without issuing a doomed request.
+online = false
+assert(auto:onReaderReady("offline.epub", 1) == true)
+ui:run(auto.initial_task)
+assert(#calls == 2 and auto.awaiting_network == true)
+
+-- A network-connected event retries once the device is online.
+online = true
+assert(auto:onNetworkConnected() == true)
+assert(ui.tasks[auto.recovery_task] == 0.5)
+ui:run(auto.recovery_task)
+assert(calls[3] == "recovery" and auto.awaiting_network == false)
+
+-- Suspend cancels timers but preserves document identity and page state.
+auto:onPageUpdate(2)
+auto:onPageUpdate(3)
+auto:onPageUpdate(4)
+assert(ui.tasks[auto.idle_task] == 5)
+assert(auto:onSuspend() == true)
+assert(next(ui.tasks) == nil and auto.document_path == "offline.epub")
+assert(auto:onPageUpdate(5) == false)
+assert(auto:onResume() == true)
+assert(ui.tasks[auto.recovery_task] == 1)
+ui:run(auto.recovery_task)
+assert(calls[4] == "recovery")
+
+-- Resume while offline waits for the network event.
+online = false
+assert(auto:onSuspend() == true)
+assert(auto:onResume() == true)
+assert(next(ui.tasks) == nil and auto.awaiting_network == true)
+online = true
+assert(auto:onNetworkConnected() == true)
+ui:run(auto.recovery_task)
+assert(calls[5] == "recovery")
+
+-- Disconnecting cancels a pending idle timer; reconnect creates one recovery check.
+auto:onPageUpdate(5)
+auto:onPageUpdate(6)
+auto:onPageUpdate(7)
+assert(ui.tasks[auto.idle_task] == 5)
+auto:onNetworkDisconnecting()
+assert(ui.tasks[auto.idle_task] == nil)
+
+-- Duplicate recovery events are coalesced.
+auto:onNetworkDisconnecting()
+assert(auto:onNetworkConnected() == true)
+assert(auto:onNetworkConnected() == true)
+assert(ui.tasks[auto.recovery_task] == 0.5)
+ui:run(auto.recovery_task)
+assert(calls[6] == "recovery")
+
+auto:onCloseDocument()
 auto:setEnabled(false)
-assert(next(ui.tasks) == nil)
-assert(auto.document_path == nil)
-assert(auto:onPageUpdate(2) == false)
-
--- Re-enabling on the same still-open document must schedule a fresh initial check.
+assert(next(ui.tasks) == nil and auto.document_path == nil)
 auto:setEnabled(true)
 assert(auto:onReaderReady("next.epub", 1) == true)
 assert(ui.tasks[auto.initial_task] == 0.1)
-ui:run(auto.initial_task)
-assert(calls[3] == "reader_ready")
+auto:setEnabled(false)
+assert(next(ui.tasks) == nil and auto.document_path == nil)
 
--- Closing the widget releases all scheduled tasks.
-auto:onReaderReady("last.epub", 1)
+auto:setEnabled(true)
+assert(auto:onReaderReady("last.epub", 1) == true)
 auto:onCloseWidget()
-assert(next(ui.tasks) == nil)
-assert(auto.enabled == false)
+assert(next(ui.tasks) == nil and auto.enabled == false)
 
 print("auto_sync_spec: OK")

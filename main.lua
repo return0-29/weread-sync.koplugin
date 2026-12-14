@@ -4,6 +4,7 @@ local InfoMessage = require("ui/widget/infomessage")
 local ButtonDialog = require("ui/widget/buttondialog")
 local InputDialog = require("ui/widget/inputdialog")
 local UIManager = require("ui/uimanager")
+local NetworkMgr = require("ui/network/manager")
 local Settings = require("weread_sync/settings")
 local API = require("weread_sync/api")
 local Position = require("weread_sync/position")
@@ -21,6 +22,8 @@ local WeReadSync = WidgetContainer:extend{
 }
 
 function WeReadSync:init()
+    self.sync_generation = 0
+    self.active_document_path = nil
     self.settings = Settings:new()
     self.api = API:new({ settings = self.settings, timeout = 8 })
     self.web_client = WebClient:new(self.settings, { timeout = 8 })
@@ -37,6 +40,7 @@ function WeReadSync:init()
         page_threshold = 8,
         idle_delay = 20,
         min_interval = 180,
+        is_online = function() return NetworkMgr:isOnline() end,
     })
     self.auto_sync:setEnabled(self.settings:get("auto_sync", false))
     self.ui.menu:registerToMainMenu(self)
@@ -52,7 +56,12 @@ function WeReadSync:onReaderReady()
         local ok, value = pcall(self.ui.getCurrentPage, self.ui)
         if ok then page = value end
     end
-    self.auto_sync:onReaderReady(self.ui.document.file, page)
+    local file_path = self.ui.document.file
+    if self.active_document_path ~= file_path then
+        self.sync_generation = self.sync_generation + 1
+        self.active_document_path = file_path
+    end
+    self.auto_sync:onReaderReady(file_path, page)
 end
 
 function WeReadSync:onPageUpdate(page)
@@ -60,10 +69,30 @@ function WeReadSync:onPageUpdate(page)
 end
 
 function WeReadSync:onCloseDocument()
+    self.sync_generation = (self.sync_generation or 0) + 1
+    self.active_document_path = nil
     if self.auto_sync then self.auto_sync:onCloseDocument() end
 end
 
+function WeReadSync:onSuspend()
+    if self.auto_sync then self.auto_sync:onSuspend() end
+end
+
+function WeReadSync:onResume()
+    if self.auto_sync then self.auto_sync:onResume() end
+end
+
+function WeReadSync:onNetworkConnected()
+    if self.auto_sync then self.auto_sync:onNetworkConnected() end
+end
+
+function WeReadSync:onNetworkDisconnecting()
+    if self.auto_sync then self.auto_sync:onNetworkDisconnecting() end
+end
+
 function WeReadSync:onCloseWidget()
+    self.sync_generation = (self.sync_generation or 0) + 1
+    self.active_document_path = nil
     if self.auto_sync then self.auto_sync:onCloseWidget() end
 end
 
@@ -411,12 +440,20 @@ end
 function WeReadSync:syncCurrentBook(options)
     options = options or {}
     local automatic = options.automatic == true
+    local request_generation = self.sync_generation or 0
+    local request_path = self.ui and self.ui.document and self.ui.document.file
     if self.settings:get("api_key", "") == "" then
         if not automatic then self:showInfo(_("请先设置微信读书 Skill API Key。")) end
         return
     end
     if not automatic then self:showInfo(_("正在检查当前书籍绑定和云端进度……")) end
     self.sync_manager:inspect(self.ui, function(snapshot, err)
+        -- Ignore replies belonging to a document that has since closed or changed.
+        if request_generation ~= (self.sync_generation or 0)
+            or not self.ui or not self.ui.document
+            or self.ui.document.file ~= request_path then
+            return
+        end
         if not snapshot then
             if not automatic then self:showInfo(_("同步检查失败：") .. tostring(err)) end
             return

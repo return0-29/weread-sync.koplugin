@@ -1,6 +1,5 @@
 -- Lifecycle-driven automatic sync checks.
--- A check may present an explicit local/cloud conflict choice; this module
--- never chooses a progress direction on the user's behalf.
+-- Progress conflicts always remain an explicit user decision.
 local AutoSync = {}
 AutoSync.__index = AutoSync
 
@@ -11,6 +10,7 @@ function AutoSync:new(ui_manager, run_check, options)
     local self = setmetatable({
         ui = ui_manager,
         run_check = run_check,
+        is_online = options.is_online,
         enabled = false,
         page_threshold = math.max(1, math.floor(tonumber(options.page_threshold) or 8)),
         idle_delay = math.max(1, tonumber(options.idle_delay) or 20),
@@ -21,18 +21,31 @@ function AutoSync:new(ui_manager, run_check, options)
         last_check_at = nil,
         initial_task = nil,
         idle_task = nil,
+        recovery_task = nil,
         idle_scheduled = false,
+        recovery_scheduled = false,
+        suspended = false,
+        awaiting_network = false,
     }, self)
 
     self.initial_task = function()
-        if not self.enabled or not self.document_path then return end
-        self.last_check_at = self:_now()
+        if not self.enabled or not self.document_path or self.suspended then return end
+        if not self:_isOnline() then
+            self.awaiting_network = true
+            return
+        end
         self.page_changes = 0
-        self.run_check("reader_ready")
+        self:_runCheck("reader_ready")
     end
+
     self.idle_task = function()
         self.idle_scheduled = false
-        if not self.enabled or not self.document_path or self.page_changes < self.page_threshold then
+        if not self.enabled or not self.document_path or self.suspended
+            or self.page_changes < self.page_threshold then
+            return
+        end
+        if not self:_isOnline() then
+            self.awaiting_network = true
             return
         end
         local now = self:_now()
@@ -42,8 +55,19 @@ function AutoSync:new(ui_manager, run_check, options)
             return
         end
         self.page_changes = 0
-        self.last_check_at = now
-        self.run_check("page_idle")
+        self:_runCheck("page_idle")
+    end
+
+    self.recovery_task = function()
+        self.recovery_scheduled = false
+        if not self.enabled or not self.document_path or self.suspended then return end
+        if not self:_isOnline() then
+            self.awaiting_network = true
+            return
+        end
+        self.awaiting_network = false
+        self.page_changes = 0
+        self:_runCheck("recovery")
     end
     return self
 end
@@ -56,10 +80,23 @@ function AutoSync:_now()
     return os.time()
 end
 
-function AutoSync:_cancelInitial()
-    if self.initial_task then
-        self.ui:unschedule(self.initial_task)
+function AutoSync:_isOnline()
+    if type(self.is_online) ~= "function" then return true end
+    local ok, value = pcall(self.is_online)
+    return ok and value == true
+end
+
+function AutoSync:_runCheck(reason)
+    self.last_check_at = self:_now()
+    local ok = pcall(self.run_check, reason)
+    if not ok then
+        -- A later network/lifecycle event may safely retry the inspection.
+        self.awaiting_network = true
     end
+end
+
+function AutoSync:_cancelInitial()
+    if self.initial_task then self.ui:unschedule(self.initial_task) end
 end
 
 function AutoSync:_cancelIdle()
@@ -69,17 +106,28 @@ function AutoSync:_cancelIdle()
     end
 end
 
+function AutoSync:_cancelRecovery()
+    if self.recovery_scheduled then
+        self.ui:unschedule(self.recovery_task)
+        self.recovery_scheduled = false
+    end
+end
+
 function AutoSync:_scheduleIdle(delay)
     self:_cancelIdle()
     self.idle_scheduled = true
     self.ui:scheduleIn(delay or self.idle_delay, self.idle_task)
 end
 
+function AutoSync:_scheduleRecovery(delay)
+    self:_cancelRecovery()
+    self.recovery_scheduled = true
+    self.ui:scheduleIn(delay or 0.5, self.recovery_task)
+end
+
 function AutoSync:setEnabled(enabled)
     self.enabled = enabled == true
-    if not self.enabled then
-        self:onCloseDocument()
-    end
+    if not self.enabled then self:onCloseDocument() end
     return self.enabled
 end
 
@@ -87,23 +135,24 @@ function AutoSync:onReaderReady(file_path, current_page)
     if not self.enabled or type(file_path) ~= "string" or file_path == "" then
         return false
     end
-    -- KOReader may call onReaderReady again after a document re-render.
-    -- Do not launch another network check for the same open document.
     if self.document_path == file_path then
         self.last_page = tonumber(current_page) or self.last_page
         return false
     end
     self:_cancelInitial()
     self:_cancelIdle()
+    self:_cancelRecovery()
     self.document_path = file_path
     self.last_page = tonumber(current_page)
     self.page_changes = 0
+    self.suspended = false
+    self.awaiting_network = false
     self.ui:scheduleIn(0.1, self.initial_task)
     return true
 end
 
 function AutoSync:onPageUpdate(page)
-    if not self.enabled or not self.document_path then return false end
+    if not self.enabled or not self.document_path or self.suspended then return false end
     page = tonumber(page)
     if not page then return false end
     if self.last_page == nil then
@@ -114,18 +163,62 @@ function AutoSync:onPageUpdate(page)
     self.last_page = page
     self.page_changes = self.page_changes + 1
     if self.page_changes >= self.page_threshold then
-        -- Restart the idle timer on every subsequent page turn.
         self:_scheduleIdle(self.idle_delay)
     end
+    return true
+end
+
+function AutoSync:onSuspend()
+    if not self.enabled or not self.document_path then return false end
+    self.suspended = true
+    self:_cancelInitial()
+    self:_cancelIdle()
+    self:_cancelRecovery()
+    return true
+end
+
+function AutoSync:onResume()
+    if not self.enabled or not self.document_path then return false end
+    self.suspended = false
+    self:_cancelInitial()
+    self:_cancelIdle()
+    if self:_isOnline() then
+        self.awaiting_network = true
+        self:_scheduleRecovery(1)
+    else
+        self.awaiting_network = true
+    end
+    return true
+end
+
+function AutoSync:onNetworkDisconnecting()
+    if not self.enabled or not self.document_path then return false end
+    self.awaiting_network = true
+    self:_cancelInitial()
+    self:_cancelIdle()
+    return true
+end
+
+function AutoSync:onNetworkConnected()
+    if not self.enabled or not self.document_path or self.suspended
+        or not self.awaiting_network then
+        return false
+    end
+    self:_cancelInitial()
+    self:_cancelIdle()
+    self:_scheduleRecovery(0.5)
     return true
 end
 
 function AutoSync:onCloseDocument()
     self:_cancelInitial()
     self:_cancelIdle()
+    self:_cancelRecovery()
     self.document_path = nil
     self.last_page = nil
     self.page_changes = 0
+    self.suspended = false
+    self.awaiting_network = false
 end
 
 function AutoSync:onCloseWidget()

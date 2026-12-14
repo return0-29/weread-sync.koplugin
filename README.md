@@ -23,6 +23,7 @@
 - 上传失败时仅对 Reader 会话解析类错误尝试一次 Cookie 续期和上下文重试；Gateway 读取错误不会触发续期。
 - 菜单提供从微信读书书架搜索选择并绑定、手动输入 bookId 备用绑定、解除绑定、手动同步、云端读取、Reader Context 和上传测试入口。
 - 自动检查同步：KOReader 打开书籍时检查一次；阅读期间累计 8 次翻页并空闲 20 秒后再次检查，自动检查间隔至少 180 秒；发现差异仍弹出本地/云端/暂不处理选项，不会静默覆盖进度；默认关闭。
+- 生命周期恢复：休眠时取消待执行检查但保留当前书籍状态；唤醒后延迟重新检查；若唤醒时离线则等待 NetworkConnected 事件后重试；网络断开事件会标记待恢复检查。关闭文档时递增请求代次，丢弃旧文档的异步检查回调，避免在新书或桌面显示过期冲突对话框。
 - 绑定时记录本地文件大小、完整 SHA-256、首尾采样 SHA-256 和可用的修改时间；同步前用轻量指纹检测文件替换，避免每次同步都重新哈希整本书。
 - Reader 状态解析、双向章节坐标映射和手动同步协调器测试用例与 Lua Language Server 静态检查。
 
@@ -34,7 +35,7 @@
 - 章节偏移单位、章节字数与阅读器进度比例的一致性，需要真实导入书籍验证；当前章节映射属于尽力而为的近似定位，不承诺段落级精度。
 - 文件替换检测已有基础实现；当前同步时采用大小、修改时间（可用时）和首尾采样哈希快速校验，极端情况下若文件中段被修改且大小/时间/采样均保持不变，仍可能漏检。
 - 书架选择式绑定已完成代码集成，真实书架响应与 KOReader 选择界面仍待实机验证。
-- 自动检查目前接入 onReaderReady 与 onPageUpdate；尚未在 Kindle Voyage 实机验证回调时序、休眠/断网恢复行为和长时间阅读稳定性。
+- 自动检查目前接入 onReaderReady、onPageUpdate、onSuspend、onResume、onNetworkConnected 和 onNetworkDisconnecting；休眠/唤醒、网络恢复与过期异步回调已有代码及 mock 测试覆盖，尚未在 Kindle Voyage 实机验证事件时序、Wi-Fi 芯片恢复行为和长时间阅读稳定性。
 - Kindle Voyage 实机完整测试。
 
 ## 官方接口优先策略
@@ -93,7 +94,7 @@ Reader Context 当前只是初步集成，尚未经过真实账号与 Kindle 网
 
 ## 测试说明
 
-Windows 测试机已安装可独立运行的 LuaJIT 2.1.1793275035（来自 MSYS2 UCRT64 官方包，SHA-256 已校验），并保留 Fengari 0.1.5 作为第二测试运行时。15 组单元测试已分别在 LuaJIT 和 Fengari 下全部通过，新增书架响应归一化和本地文件指纹测试。测试覆盖进度换算、章节映射、协议签名、MD5/SHA-256 校验向量、Cookie 解析、Reader State、Reader Context、payload 构造、上传编排器（拒绝、续期失败、异常恢复及并发场景）、Web Client 的 Cookie 续期提交/回滚，以及手动同步协调器的绑定、差异判断、云端跳转、本地上传和过期快照保护；自动同步调度器的开书检查、翻页计数、空闲防抖、冷却、关闭和重新启用。测试中的 KOReader FFI、LuaSocket 和 UI 依赖使用 mock，不代表真实子进程、UI 生命周期或网络请求已通过验证。可双击 `D:\weread\test-runtime\run-tests.cmd` 在 LuaJIT 下重跑；`run-tests-fengari.cmd` 用于第二运行时复核。仍需在 Kindle Voyage 上完成实机验证。
+Windows 测试机已安装可独立运行的 LuaJIT 2.1.1793275035（来自 MSYS2 UCRT64 官方包，SHA-256 已校验），并保留 Fengari 0.1.5 作为第二测试运行时。15 组单元测试已分别在 LuaJIT 和 Fengari 下全部通过，新增书架响应归一化和本地文件指纹测试。测试覆盖进度换算、章节映射、协议签名、MD5/SHA-256 校验向量、Cookie 解析、Reader State、Reader Context、payload 构造、上传编排器（拒绝、续期失败、异常恢复及并发场景）、Web Client 的 Cookie 续期提交/回滚，以及手动同步协调器的绑定、差异判断、云端跳转、本地上传和过期快照保护；自动同步调度器的开书检查、翻页计数、空闲防抖、冷却、休眠/唤醒、离线等待、网络恢复、关闭和重新启用。测试中的 KOReader FFI、LuaSocket 和 UI 依赖使用 mock，不代表真实子进程、UI 生命周期或网络请求已通过验证。可双击 `D:\weread\test-runtime\run-tests.cmd` 在 LuaJIT 下重跑；`run-tests-fengari.cmd` 用于第二运行时复核。仍需在 Kindle Voyage 上完成实机验证。
 
 ## 许可
 

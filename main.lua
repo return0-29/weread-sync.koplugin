@@ -16,6 +16,7 @@ local Uploader = require("weread_sync/uploader")
 local SyncManager = require("weread_sync/sync_manager")
 local Identity = require("weread_sync/identity")
 local AutoSync = require("weread_sync/auto_sync")
+local Checkpoint = require("weread_sync/checkpoint")
 
 local WeReadSync = WidgetContainer:extend{
     name = "weread_sync",
@@ -24,6 +25,7 @@ local WeReadSync = WidgetContainer:extend{
 function WeReadSync:init()
     self.sync_generation = 0
     self.active_document_path = nil
+    self.last_position_snapshot = nil
     self.settings = Settings:new()
     self.api = API:new({ settings = self.settings, timeout = 8 })
     self.web_client = WebClient:new(self.settings, { timeout = 8 })
@@ -46,34 +48,87 @@ function WeReadSync:init()
     self.ui.menu:registerToMainMenu(self)
 end
 
-function WeReadSync:onReaderReady()
-    if not self.auto_sync then return end
+function WeReadSync:startAutoSyncForCurrentBook()
+    if not self.auto_sync or not self.ui or not self.ui.document then return end
     local enabled = self.settings:get("auto_sync", false) == true
     self.auto_sync:setEnabled(enabled)
-    if not enabled or not self.ui or not self.ui.document then return end
+    if not enabled then return end
     local page
     if type(self.ui.getCurrentPage) == "function" then
         local ok, value = pcall(self.ui.getCurrentPage, self.ui)
         if ok then page = value end
     end
+    self.auto_sync:onReaderReady(self.ui.document.file, page)
+end
+
+function WeReadSync:onReaderReady()
+    if not self.auto_sync or not self.ui or not self.ui.document then return end
     local file_path = self.ui.document.file
     if self.active_document_path ~= file_path then
         self.sync_generation = self.sync_generation + 1
         self.active_document_path = file_path
+        self.last_position_snapshot = nil
     end
-    self.auto_sync:onReaderReady(file_path, page)
-end
+    self.auto_sync:setEnabled(self.settings:get("auto_sync", false) == true)
 
+    local pending = self.settings:getPendingCheckpoint(file_path)
+    if pending then
+        local binding = self.settings:getBookBinding(file_path)
+        if not binding then
+            self.settings:clearPendingCheckpoint(file_path)
+        else
+            local identity_ok, identity = pcall(Identity.quickFromFile, file_path)
+            -- An unreadable file is not proof that the checkpoint is stale.
+            if not identity_ok or not identity then return end
+            local valid = Checkpoint.matches(pending, file_path, binding, identity)
+            if not valid then
+                self.settings:clearPendingCheckpoint(file_path)
+            else
+                local current = Position.fromUI(self.ui)
+                if not current then return end
+                if Checkpoint.needsRestore(pending, current, 0.01) then
+                    self:showCheckpointChoiceDialog(pending, current)
+                    return
+                end
+                self.settings:clearPendingCheckpoint(file_path)
+            end
+        end
+    end
+    self:startAutoSyncForCurrentBook()
+end
 function WeReadSync:onPageUpdate(page)
+    local position = Position.fromUI(self.ui)
+    if position then self.last_position_snapshot = position end
     if self.auto_sync then self.auto_sync:onPageUpdate(page) end
 end
 
 function WeReadSync:onCloseDocument()
+    local path = (self.ui and self.ui.document and self.ui.document.file) or self.active_document_path
+    local position = Position.fromUI(self.ui)
+    if not position and self.last_position_snapshot
+        and self.last_position_snapshot.file_path == path then
+        position = self.last_position_snapshot
+    end
+    if path and position and not self.settings:getPendingCheckpoint(path) then
+        local binding = self.settings:getBookBinding(path)
+        local identity
+        if binding then
+            local ok, value = pcall(Identity.quickFromFile, path)
+            if ok then identity = value end
+            if not identity and binding.file_size and binding.file_quick_sha256 then
+                identity = { size = binding.file_size, quick_sha256 = binding.file_quick_sha256 }
+            end
+        end
+        local checkpoint = Checkpoint.create(position, binding, identity)
+        if checkpoint then
+            self.settings:setPendingCheckpoint(path, checkpoint)
+        end
+    end
     self.sync_generation = (self.sync_generation or 0) + 1
     self.active_document_path = nil
+    self.last_position_snapshot = nil
     if self.auto_sync then self.auto_sync:onCloseDocument() end
 end
-
 function WeReadSync:onSuspend()
     if self.auto_sync then self.auto_sync:onSuspend() end
 end
@@ -369,6 +424,68 @@ function WeReadSync:unbindCurrentBook()
     UIManager:show(dialog)
 end
 
+function WeReadSync:showCheckpointChoiceDialog(checkpoint, current_position)
+    local dialog
+    local file_path = checkpoint.file_path
+    local generation = self.sync_generation
+    local function finish_choice(choice)
+        UIManager:close(dialog)
+        if not self.ui or not self.ui.document or self.ui.document.file ~= file_path
+            or self.sync_generation ~= generation then
+            return
+        end
+        if choice == "restore" then
+            local binding = self.settings:getBookBinding(file_path)
+            local identity_ok, identity = pcall(Identity.quickFromFile, file_path)
+            if not identity_ok or not identity then
+                self:showInfo(_("暂时无法验证书籍文件，关闭时的进度记录仍会保留。"))
+                return
+            end
+            local valid = Checkpoint.matches(checkpoint, file_path, binding, identity)
+            if not valid then
+                self.settings:clearPendingCheckpoint(file_path)
+                self:showInfo(_("书籍文件已变化，已取消恢复旧进度。"))
+                return
+            end
+            local current = Position.fromUI(self.ui)
+            local ok, err
+            if current and checkpoint.current_page and checkpoint.total_pages
+                and current.total_pages == checkpoint.total_pages then
+                ok, err = Position.gotoPage(self.ui, checkpoint.current_page)
+            else
+                ok, err = Position.gotoFraction(self.ui, checkpoint.fraction)
+            end
+            if not ok then
+                self:showInfo(_("无法恢复关闭时的阅读位置：") .. tostring(err))
+                return
+            end
+            self.settings:clearPendingCheckpoint(file_path)
+            self.last_position_snapshot = Position.fromUI(self.ui)
+            self:showInfo(string.format(_("已恢复关闭书籍时的进度：%.2f%%。"), checkpoint.percent))
+            self:startAutoSyncForCurrentBook()
+        elseif choice == "keep" then
+            self.settings:clearPendingCheckpoint(file_path)
+            self:showInfo(_("已保留当前阅读位置，关闭时的进度记录已清除。"))
+            self:startAutoSyncForCurrentBook()
+        end
+        -- "later" deliberately keeps the checkpoint and postpones automatic checks
+        -- until the next time this book is opened.
+    end
+    dialog = ButtonDialog:new{
+        title = string.format(
+            _("发现上次关闭书籍时保存的进度。\n关闭时：%.2f%%\n当前：%.2f%%\n请选择如何处理。"),
+            checkpoint.percent,
+            current_position and current_position.percent or 0
+        ),
+        buttons = {
+            {{ text = string.format(_("恢复关闭时进度（%.2f%%）"), checkpoint.percent),
+                callback = function() finish_choice("restore") end }},
+            {{ text = _("保留当前进度"), callback = function() finish_choice("keep") end }},
+            {{ text = _("稍后决定"), callback = function() finish_choice("later") end }},
+        },
+    }
+    UIManager:show(dialog)
+end
 function WeReadSync:showSyncChoiceDialog(snapshot)
     local dialog
     local has_web_login = Cookie.hasLogin(self.settings:getWebCookies())
@@ -442,6 +559,10 @@ function WeReadSync:syncCurrentBook(options)
     local automatic = options.automatic == true
     local request_generation = self.sync_generation or 0
     local request_path = self.ui and self.ui.document and self.ui.document.file
+    if request_path and self.settings:getPendingCheckpoint(request_path) then
+        if not automatic then self:showInfo(_("请先处理上次关闭书籍时暂存的进度，再进行云端同步。")) end
+        return
+    end
     if self.settings:get("api_key", "") == "" then
         if not automatic then self:showInfo(_("请先设置微信读书 Skill API Key。")) end
         return

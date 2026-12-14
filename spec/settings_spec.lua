@@ -1,0 +1,36 @@
+local saved = {}
+local storage = {
+    readSetting = function(_, key) return saved[key] end,
+    saveSetting = function(_, key, value) saved[key] = value end,
+    flush = function() end,
+}
+package.preload["datastorage"] = function()
+    return { getSettingsDir = function() return "/tmp" end }
+end
+package.preload["luasettings"] = function()
+    return { open = function(_, path)
+        assert(path == "/tmp/weread_sync.lua")
+        return storage
+    end }
+end
+
+local Settings = require("weread_sync/settings")
+local settings = Settings:new()
+local checkpoint = { book_id = "BOOK-1", percent = 72.5 }
+settings:setPendingCheckpoint("D:/book.epub", checkpoint)
+assert(settings:getPendingCheckpoint("D:/book.epub").percent == 72.5)
+assert(settings:getPendingCheckpoint("D:/other.epub") == nil)
+assert(settings:clearPendingCheckpoint("D:/book.epub") == true)
+assert(settings:getPendingCheckpoint("D:/book.epub") == nil)
+assert(settings:clearPendingCheckpoint("D:/book.epub") == false)
+
+settings:bindBook("D:/book.epub", {
+    book_id = "BOOK-1", title = "Test",
+    file_size = 100, file_quick_sha256 = "quick",
+})
+settings:setPendingCheckpoint("D:/book.epub", checkpoint)
+settings:unbindBook("D:/book.epub")
+assert(settings:getBookBinding("D:/book.epub") == nil)
+assert(settings:getPendingCheckpoint("D:/book.epub") == nil)
+
+print("settings_spec: OK")

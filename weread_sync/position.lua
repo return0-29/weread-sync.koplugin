@@ -1,5 +1,6 @@
--- KOReader 本地阅读位置适配。
--- 第一版统一使用全书百分比；章节位置只作为后续扩展。
+-- KOReader local reading-position adapter.
+-- Whole-book percentage is the shared sync coordinate; exact page restore is
+-- used for local close checkpoints when the pagination layout is unchanged.
 local Position = {}
 
 local function clamp(value)
@@ -45,6 +46,25 @@ function Position.gotoFraction(ui, fraction)
     end
     local Event = require("ui/event")
     ui:handleEvent(Event:new("GotoPercent", fraction * 100))
+    return true
+end
+
+function Position.gotoPage(ui, page)
+    if not ui or not ui.document then
+        return nil, "no_open_document"
+    end
+    page = tonumber(page)
+    local document = ui.document
+    if not page or page < 1 or type(document.getPageCount) ~= "function" then
+        return nil, "invalid_page"
+    end
+    local ok, total_pages = pcall(document.getPageCount, document)
+    total_pages = ok and tonumber(total_pages) or nil
+    if not total_pages or page > total_pages then
+        return nil, "page_out_of_range"
+    end
+    local Event = require("ui/event")
+    ui:handleEvent(Event:new("GotoPage", page))
     return true
 end
 

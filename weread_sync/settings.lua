@@ -84,10 +84,35 @@ function Settings:updateBookFingerprint(file_path, identity)
     return updated
 end
 
-function Settings:unbindBook(file_path)
-    return self:update("book_bindings", function(bindings)
-        bindings[file_path] = nil
+function Settings:setPendingCheckpoint(file_path, checkpoint)
+    assert(type(file_path) == "string" and file_path ~= "", "file_path is required")
+    assert(type(checkpoint) == "table", "checkpoint is required")
+    return self:update("pending_progress_checkpoints", function(checkpoints)
+        checkpoints[file_path] = checkpoint
     end)
 end
 
+function Settings:getPendingCheckpoint(file_path)
+    local checkpoints = self:get("pending_progress_checkpoints", {})
+    return type(checkpoints) == "table" and checkpoints[file_path] or nil
+end
+
+function Settings:clearPendingCheckpoint(file_path)
+    if type(file_path) ~= "string" or file_path == "" then return false end
+    local removed = false
+    self:update("pending_progress_checkpoints", function(checkpoints)
+        if checkpoints[file_path] ~= nil then
+            checkpoints[file_path] = nil
+            removed = true
+        end
+    end)
+    return removed
+end
+function Settings:unbindBook(file_path)
+    local updated = self:update("book_bindings", function(bindings)
+        bindings[file_path] = nil
+    end)
+    self:clearPendingCheckpoint(file_path)
+    return updated
+end
 return Settings

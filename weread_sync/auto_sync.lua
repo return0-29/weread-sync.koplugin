@@ -1,0 +1,136 @@
+-- Lifecycle-driven automatic sync checks.
+-- A check may present an explicit local/cloud conflict choice; this module
+-- never chooses a progress direction on the user's behalf.
+local AutoSync = {}
+AutoSync.__index = AutoSync
+
+function AutoSync:new(ui_manager, run_check, options)
+    options = options or {}
+    assert(ui_manager and type(ui_manager.scheduleIn) == "function", "ui_manager is required")
+    assert(type(run_check) == "function", "run_check is required")
+    local self = setmetatable({
+        ui = ui_manager,
+        run_check = run_check,
+        enabled = false,
+        page_threshold = math.max(1, math.floor(tonumber(options.page_threshold) or 8)),
+        idle_delay = math.max(1, tonumber(options.idle_delay) or 20),
+        min_interval = math.max(0, tonumber(options.min_interval) or 180),
+        document_path = nil,
+        last_page = nil,
+        page_changes = 0,
+        last_check_at = nil,
+        initial_task = nil,
+        idle_task = nil,
+        idle_scheduled = false,
+    }, self)
+
+    self.initial_task = function()
+        if not self.enabled or not self.document_path then return end
+        self.last_check_at = self:_now()
+        self.page_changes = 0
+        self.run_check("reader_ready")
+    end
+    self.idle_task = function()
+        self.idle_scheduled = false
+        if not self.enabled or not self.document_path or self.page_changes < self.page_threshold then
+            return
+        end
+        local now = self:_now()
+        local remaining = self.min_interval - (now - (self.last_check_at or -math.huge))
+        if remaining > 0 then
+            self:_scheduleIdle(remaining)
+            return
+        end
+        self.page_changes = 0
+        self.last_check_at = now
+        self.run_check("page_idle")
+    end
+    return self
+end
+
+function AutoSync:_now()
+    if type(self.ui.getElapsedTimeSinceBoot) == "function" then
+        local ok, value = pcall(self.ui.getElapsedTimeSinceBoot, self.ui)
+        if ok and tonumber(value) then return tonumber(value) end
+    end
+    return os.time()
+end
+
+function AutoSync:_cancelInitial()
+    if self.initial_task then
+        self.ui:unschedule(self.initial_task)
+    end
+end
+
+function AutoSync:_cancelIdle()
+    if self.idle_scheduled then
+        self.ui:unschedule(self.idle_task)
+        self.idle_scheduled = false
+    end
+end
+
+function AutoSync:_scheduleIdle(delay)
+    self:_cancelIdle()
+    self.idle_scheduled = true
+    self.ui:scheduleIn(delay or self.idle_delay, self.idle_task)
+end
+
+function AutoSync:setEnabled(enabled)
+    self.enabled = enabled == true
+    if not self.enabled then
+        self:onCloseDocument()
+    end
+    return self.enabled
+end
+
+function AutoSync:onReaderReady(file_path, current_page)
+    if not self.enabled or type(file_path) ~= "string" or file_path == "" then
+        return false
+    end
+    -- KOReader may call onReaderReady again after a document re-render.
+    -- Do not launch another network check for the same open document.
+    if self.document_path == file_path then
+        self.last_page = tonumber(current_page) or self.last_page
+        return false
+    end
+    self:_cancelInitial()
+    self:_cancelIdle()
+    self.document_path = file_path
+    self.last_page = tonumber(current_page)
+    self.page_changes = 0
+    self.ui:scheduleIn(0.1, self.initial_task)
+    return true
+end
+
+function AutoSync:onPageUpdate(page)
+    if not self.enabled or not self.document_path then return false end
+    page = tonumber(page)
+    if not page then return false end
+    if self.last_page == nil then
+        self.last_page = page
+        return false
+    end
+    if page == self.last_page then return false end
+    self.last_page = page
+    self.page_changes = self.page_changes + 1
+    if self.page_changes >= self.page_threshold then
+        -- Restart the idle timer on every subsequent page turn.
+        self:_scheduleIdle(self.idle_delay)
+    end
+    return true
+end
+
+function AutoSync:onCloseDocument()
+    self:_cancelInitial()
+    self:_cancelIdle()
+    self.document_path = nil
+    self.last_page = nil
+    self.page_changes = 0
+end
+
+function AutoSync:onCloseWidget()
+    self:onCloseDocument()
+    self.enabled = false
+end
+
+return AutoSync

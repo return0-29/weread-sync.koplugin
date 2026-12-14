@@ -14,6 +14,7 @@ local ReaderContext = require("weread_sync/reader_context")
 local Uploader = require("weread_sync/uploader")
 local SyncManager = require("weread_sync/sync_manager")
 local Identity = require("weread_sync/identity")
+local AutoSync = require("weread_sync/auto_sync")
 
 local WeReadSync = WidgetContainer:extend{
     name = "weread_sync",
@@ -30,7 +31,40 @@ function WeReadSync:init()
         tolerance = 0.5,
         identity = Identity,
     })
+    self.auto_sync = AutoSync:new(UIManager, function(reason)
+        self:syncCurrentBook({ automatic = true, reason = reason })
+    end, {
+        page_threshold = 8,
+        idle_delay = 20,
+        min_interval = 180,
+    })
+    self.auto_sync:setEnabled(self.settings:get("auto_sync", false))
     self.ui.menu:registerToMainMenu(self)
+end
+
+function WeReadSync:onReaderReady()
+    if not self.auto_sync then return end
+    local enabled = self.settings:get("auto_sync", false) == true
+    self.auto_sync:setEnabled(enabled)
+    if not enabled or not self.ui or not self.ui.document then return end
+    local page
+    if type(self.ui.getCurrentPage) == "function" then
+        local ok, value = pcall(self.ui.getCurrentPage, self.ui)
+        if ok then page = value end
+    end
+    self.auto_sync:onReaderReady(self.ui.document.file, page)
+end
+
+function WeReadSync:onPageUpdate(page)
+    if self.auto_sync then self.auto_sync:onPageUpdate(page) end
+end
+
+function WeReadSync:onCloseDocument()
+    if self.auto_sync then self.auto_sync:onCloseDocument() end
+end
+
+function WeReadSync:onCloseWidget()
+    if self.auto_sync then self.auto_sync:onCloseWidget() end
 end
 
 function WeReadSync:showInfo(message)
@@ -374,34 +408,41 @@ function WeReadSync:showSyncChoiceDialog(snapshot)
     UIManager:show(dialog)
 end
 
-function WeReadSync:syncCurrentBook()
+function WeReadSync:syncCurrentBook(options)
+    options = options or {}
+    local automatic = options.automatic == true
     if self.settings:get("api_key", "") == "" then
-        self:showInfo(_("请先设置微信读书 Skill API Key。"))
+        if not automatic then self:showInfo(_("请先设置微信读书 Skill API Key。")) end
         return
     end
-    self:showInfo(_("正在检查当前书籍绑定和云端进度……"))
+    if not automatic then self:showInfo(_("正在检查当前书籍绑定和云端进度……")) end
     self.sync_manager:inspect(self.ui, function(snapshot, err)
         if not snapshot then
-            self:showInfo(_("同步检查失败：") .. tostring(err))
+            if not automatic then self:showInfo(_("同步检查失败：") .. tostring(err)) end
             return
         end
         if snapshot.status == "unbound" then
-            self:showInfo(_("当前本地书籍尚未绑定微信读书书籍，请先从微信读书书架选择并绑定。"))
+            if not automatic then self:showInfo(_("当前本地书籍尚未绑定微信读书书籍，请先从微信读书书架选择并绑定。")) end
             return
         end
         if snapshot.status == "file_changed" then
-            self:showInfo(_("检测到当前路径下的书籍文件内容与绑定时不同。为防止把进度同步到错误书籍，请重新绑定当前文件。"))
+            if not automatic then
+                self:showInfo(_("检测到当前路径下的书籍文件内容与绑定时不同。为防止把进度同步到错误书籍，请重新绑定当前文件。"))
+            end
             return
         end
         if snapshot.status == "same" then
-            self:showInfo(string.format(
-                _("本地与云端进度差异不超过 %.2f 个百分点，无需同步。\n本地：%.2f%%\n云端：%.2f%%"),
-                snapshot.tolerance,
-                snapshot.local_position.percent,
-                snapshot.cloud_position_percent or snapshot.cloud_percent
-            ))
+            if not automatic then
+                self:showInfo(string.format(
+                    _("本地与云端进度差异不超过 %.2f 个百分点，无需同步。\n本地：%.2f%%\n云端：%.2f%%"),
+                    snapshot.tolerance,
+                    snapshot.local_position.percent,
+                    snapshot.cloud_position_percent or snapshot.cloud_percent
+                ))
+            end
             return
         end
+        -- Automatic mode still requires an explicit choice whenever progress differs.
         self:showSyncChoiceDialog(snapshot)
     end)
 end
@@ -650,6 +691,21 @@ function WeReadSync:addToMainMenu(menu_items)
             {
                 text = _("解除当前书籍绑定"),
                 callback = function() self:unbindCurrentBook() end,
+            },
+            {
+                text = _("自动检查并提示同步"),
+                checked_func = function() return self.settings:get("auto_sync", false) == true end,
+                callback = function()
+                    local enabled = not (self.settings:get("auto_sync", false) == true)
+                    self.settings:set("auto_sync", enabled)
+                    self.auto_sync:setEnabled(enabled)
+                    if enabled then
+                        self:onReaderReady()
+                        self:showInfo(_("自动检查已开启：打开书籍时检查；阅读期间每 8 次翻页并空闲后检查。进度冲突仍由你选择。"))
+                    else
+                        self:showInfo(_("自动检查已关闭。"))
+                    end
+                end,
             },
             {
                 text = _("手动同步当前书籍"),

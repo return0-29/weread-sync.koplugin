@@ -30,6 +30,30 @@ local Identity = require("weread_sync/identity")
 local AutoSync = require("weread_sync/auto_sync")
 local Checkpoint = require("weread_sync/checkpoint")
 
+local BOOKSHELF_SOURCE_ID = "weread_sync"
+local BOOKSHELF_REMOTE_PREFIX = "weread-sync://"
+
+local function prepareShelfBooks(books)
+    books = type(books) == "table" and books or {}
+    for _, book in ipairs(books) do
+        local raw = type(book.raw) == "table" and book.raw or {}
+        book.is_top = raw.isTop == true or tonumber(raw.isTop) == 1
+        book.read_update_time = tonumber(raw.readUpdateTime) or tonumber(raw.updateTime) or 0
+        book.cover_url = Protocol.normalize_cover_url(book.cover)
+        local cache_ok, path = pcall(CoverCache.getCachedPath, CoverCache, book.book_id)
+        if cache_ok then book.cover_path = path end
+        book.cover_loaded = book.cover_path ~= nil or not book.cover_url
+    end
+    table.sort(books, function(a, b)
+        if a.is_top ~= b.is_top then return a.is_top end
+        if a.read_update_time ~= b.read_update_time then
+            return a.read_update_time > b.read_update_time
+        end
+        return tostring(a.title):lower() < tostring(b.title):lower()
+    end)
+    return books
+end
+
 local WeReadSync = WidgetContainer:extend{
     name = "weread_sync",
 }
@@ -37,6 +61,14 @@ local WeReadSync = WidgetContainer:extend{
 function WeReadSync:init()
     self.sync_generation = 0
     self.book_info_cache = {}
+    self.bookshelf_source_books = nil
+    self.bookshelf_source_by_id = {}
+    self.bookshelf_source_fetching = false
+    self.bookshelf_source_attempted = false
+    self.bookshelf_source_error = nil
+    self.bookshelf_source_callbacks = {}
+    self.bookshelf_cover_requests = {}
+    self.bookshelf_api = nil
     self.active_document_path = nil
     self.last_position_snapshot = nil
     self.settings = Settings:new()
@@ -59,6 +91,229 @@ function WeReadSync:init()
     })
     self.auto_sync:setEnabled(self.settings:get("auto_sync", false))
     self.ui.menu:registerToMainMenu(self)
+    if not self:registerBookshelfSource() then
+        UIManager:nextTick(function() self:registerBookshelfSource() end)
+    end
+end
+
+function WeReadSync:notifyBookshelfSourceChanged()
+    local bookshelf = self.bookshelf_api
+    if not bookshelf or type(bookshelf.sourceChanged) ~= "function" then return end
+    local ok, err = pcall(bookshelf.sourceChanged, bookshelf, BOOKSHELF_SOURCE_ID)
+    if not ok then
+        logger.warn("WeReadSync: Bookshelf refresh notification failed", tostring(err))
+    end
+end
+
+function WeReadSync:registerBookshelfSource()
+    local bookshelf = self.ui and self.ui.bookshelf
+    if not bookshelf or type(bookshelf.registerSource) ~= "function"
+        or (tonumber(bookshelf.SOURCE_API) or 0) < 1 then
+        return false
+    end
+
+    local spec = {
+        api = 1,
+        label = function() return _("微信读书书架") end,
+        available = function()
+            return self.settings:get("api_key", "") ~= ""
+        end,
+        remote_prefix = BOOKSHELF_REMOTE_PREFIX,
+        cover = function(record)
+            return self:renderBookshelfCover(record)
+        end,
+        fetch = function(source, drill, offset, limit)
+            return self:fetchBookshelfSource(source, drill, offset, limit)
+        end,
+        refresh = function(source, drill, done)
+            self:loadBookshelfSource(true, function()
+                if type(done) == "function" then done() end
+            end)
+        end,
+        empty = function()
+            if self.bookshelf_source_fetching then
+                return _("正在读取微信读书书架"), _("请稍候……"), { loading = true }
+            end
+            if self.bookshelf_source_error then
+                return _("暂时无法读取书架"), _("请检查网络和 API Key，然后下拉刷新。")
+            end
+            return _("微信读书书架为空"), _("当前微信读书账号没有可显示的电子书。")
+        end,
+        open = function(record)
+            self:showBookDetails(self:bookshelfRecordToBook(record))
+            return true
+        end,
+        info = function(record)
+            self:showBookDetails(self:bookshelfRecordToBook(record))
+        end,
+    }
+
+    local ok, registered, register_err = pcall(
+        bookshelf.registerSource, bookshelf, BOOKSHELF_SOURCE_ID, spec)
+    if not ok or not registered then
+        logger.warn("WeReadSync: unable to register Bookshelf source",
+            tostring(ok and register_err or registered))
+        return false
+    end
+    self.bookshelf_api = bookshelf
+    return true
+end
+
+function WeReadSync:bookshelfRecordToBook(record)
+    return {
+        book_id = tostring(record.weread_book_id or record.book_id or ""),
+        title = tostring(record.title or ""),
+        author = tostring(record.author or ""),
+        category = tostring(record.category or ""),
+        cover = record.cover_url or record.cover,
+    }
+end
+
+function WeReadSync:renderBookshelfCover(record)
+    local book_id = tostring(record.weread_book_id or record.book_id or "")
+    local path = CoverCache:getCachedPath(book_id)
+    if not path then return nil end
+
+    -- Bookshelf asks for covers only for the visible page and frees the returned
+    -- blitbuffer after painting. Render from our original cache file instead of
+    -- handing Bookshelf a path that could create a second persistent thumbnail.
+    local width = math.max(96, math.floor(Screen:getWidth() / 4))
+    local height = math.floor(width * 1.45)
+    local RenderImage = require("ui/renderimage")
+    local ok, cover = pcall(function()
+        return RenderImage:renderImageFile(path, false, width, height)
+    end)
+    if not ok or not cover then return nil end
+    return cover, cover:getWidth(), cover:getHeight()
+end
+
+function WeReadSync:loadBookshelfSource(force, callback)
+    callback = type(callback) == "function" and callback or nil
+    if self.bookshelf_source_fetching then
+        if callback then
+            self.bookshelf_source_callbacks[#self.bookshelf_source_callbacks + 1] = callback
+        end
+        return
+    end
+    if not force and self.bookshelf_source_attempted then
+        if callback then
+            local ok, callback_err = pcall(callback,
+                self.bookshelf_source_books, self.bookshelf_source_error)
+            if not ok then logger.warn("WeReadSync: Bookshelf source callback failed", tostring(callback_err)) end
+        end
+        return
+    end
+    if self.settings:get("api_key", "") == "" then
+        self.bookshelf_source_attempted = true
+        self.bookshelf_source_error = "missing_api_key"
+        if callback then callback(nil, self.bookshelf_source_error) end
+        self:notifyBookshelfSourceChanged()
+        return
+    end
+
+    self.bookshelf_source_fetching = true
+    self.bookshelf_source_error = nil
+    if callback then
+        self.bookshelf_source_callbacks[#self.bookshelf_source_callbacks + 1] = callback
+    end
+    local function finish(shelf, err)
+        self.bookshelf_source_fetching = false
+        self.bookshelf_source_attempted = true
+        if shelf then
+            local books = prepareShelfBooks(shelf.books)
+            self.bookshelf_source_books = books
+            self.bookshelf_source_by_id = {}
+            for _, book in ipairs(books) do
+                self.bookshelf_source_by_id[tostring(book.book_id)] = book
+            end
+            self.bookshelf_source_error = nil
+        else
+            self.bookshelf_source_error = tostring(err or "shelf_request_failed")
+        end
+
+        local pending = self.bookshelf_source_callbacks
+        self.bookshelf_source_callbacks = {}
+        for _, pending_callback in ipairs(pending) do
+            local callback_ok, callback_err = pcall(pending_callback,
+                self.bookshelf_source_books, self.bookshelf_source_error)
+            if not callback_ok then
+                logger.warn("WeReadSync: Bookshelf source callback failed", tostring(callback_err))
+            end
+        end
+        self:notifyBookshelfSourceChanged()
+    end
+
+    local ok, request_err = pcall(self.api.getShelfAsync, self.api, finish)
+    if not ok then finish(nil, request_err) end
+end
+
+function WeReadSync:requestBookshelfSourceCovers(records)
+    local pending = {}
+    for _, record in ipairs(records) do
+        local book_id = tostring(record.weread_book_id or "")
+        local book = self.bookshelf_source_by_id[book_id]
+        if book and not book.cover_path and not book.cover_loaded
+            and book.cover_url and not self.bookshelf_cover_requests[book_id] then
+            self.bookshelf_cover_requests[book_id] = true
+            pending[#pending + 1] = {
+                book_id = book_id,
+                cover_url = book.cover_url,
+            }
+        end
+    end
+    if #pending == 0 then return end
+
+    local ok, err = pcall(CoverCache.downloadAsync, CoverCache, pending, function(paths)
+        for _, record in ipairs(pending) do
+            local book_id = tostring(record.book_id)
+            self.bookshelf_cover_requests[book_id] = nil
+            local book = self.bookshelf_source_by_id[book_id]
+            if book then
+                book.cover_path = paths and paths[book_id] or nil
+                book.cover_loaded = true
+            end
+        end
+        self:notifyBookshelfSourceChanged()
+    end)
+    if not ok then
+        logger.warn("WeReadSync: Bookshelf cover download failed to start", tostring(err))
+        for _, record in ipairs(pending) do
+            local book_id = tostring(record.book_id)
+            self.bookshelf_cover_requests[book_id] = nil
+            local book = self.bookshelf_source_by_id[book_id]
+            if book then book.cover_loaded = true end
+        end
+        self:notifyBookshelfSourceChanged()
+    end
+end
+
+function WeReadSync:fetchBookshelfSource(_, drill, offset, limit)
+    if drill then return {}, 0 end
+    if not self.bookshelf_source_attempted then
+        self:loadBookshelfSource(false)
+        return {}, nil
+    end
+    local books = self.bookshelf_source_books or {}
+    offset = math.max(0, math.floor(tonumber(offset) or 0))
+    limit = math.max(1, math.floor(tonumber(limit) or 12))
+    local records = {}
+    for index = offset + 1, math.min(#books, offset + limit) do
+        local book = books[index]
+        local record = {
+            filepath = BOOKSHELF_REMOTE_PREFIX .. Protocol.urlencode(book.book_id),
+            weread_book_id = tostring(book.book_id),
+            title = tostring(book.title or book.book_id),
+            author = tostring(book.author or ""),
+            category = tostring(book.category or ""),
+            cover_url = book.cover_url,
+            is_top = book.is_top,
+            last_read_time = book.read_update_time,
+            last_opened = book.read_update_time,
+        }
+        records[#records + 1] = record
+    end
+    self:requestBookshelfSourceCovers(records)
+    return records, #books
 end
 
 function WeReadSync:startAutoSyncForCurrentBook()
@@ -75,6 +330,7 @@ function WeReadSync:startAutoSyncForCurrentBook()
 end
 
 function WeReadSync:onReaderReady()
+    if not self.bookshelf_api then self:registerBookshelfSource() end
     if not self.auto_sync or not self.ui or not self.ui.document then return end
     local file_path = self.ui.document.file
     if self.active_document_path ~= file_path then
@@ -215,34 +471,17 @@ function WeReadSync:showBookShelf()
         return
     end
     self:showInfo(_("正在读取微信读书书架……"))
-    self.api:getShelfAsync(function(shelf, shelf_err)
+    self:registerBookshelfSource()
+    self:loadBookshelfSource(true, function(books, shelf_err)
         local ok, setup_err = pcall(function()
-            if not shelf then
+            if not books then
                 self:showInfo(_("读取微信读书书架失败：") .. tostring(shelf_err))
                 return
             end
-            local books = shelf.books or {}
             if #books == 0 then
                 self:showInfo(_("微信读书书架没有可显示的电子书。"))
                 return
             end
-
-            for _, book in ipairs(books) do
-                local raw = type(book.raw) == "table" and book.raw or {}
-                book.is_top = raw.isTop == true or tonumber(raw.isTop) == 1
-                book.read_update_time = tonumber(raw.readUpdateTime) or tonumber(raw.updateTime) or 0
-                book.cover_url = Protocol.normalize_cover_url(book.cover)
-                local cache_ok, path = pcall(CoverCache.getCachedPath, CoverCache, book.book_id)
-                if cache_ok then book.cover_path = path end
-                book.cover_loaded = book.cover_path ~= nil or not book.cover_url
-            end
-            table.sort(books, function(a, b)
-                if a.is_top ~= b.is_top then return a.is_top end
-                if a.read_update_time ~= b.read_update_time then
-                    return a.read_update_time > b.read_update_time
-                end
-                return tostring(a.title):lower() < tostring(b.title):lower()
-            end)
 
             local picker
             local download_running, download_pending = false, false
@@ -305,6 +544,7 @@ function WeReadSync:showBookShelf()
                             if not picker.closed then
                                 picker:updateItems()
                             end
+                            self:notifyBookshelfSourceChanged()
                         end)
                         if not update_ok then
                             logger.warn("WeReadSync: bookshelf cover refresh failed", tostring(update_err))

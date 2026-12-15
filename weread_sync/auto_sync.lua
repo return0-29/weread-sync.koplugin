@@ -131,12 +131,16 @@ function AutoSync:setEnabled(enabled)
     return self.enabled
 end
 
-function AutoSync:onReaderReady(file_path, current_page)
+function AutoSync:onReaderReady(file_path, current_page, skip_initial_check)
     if not self.enabled or type(file_path) ~= "string" or file_path == "" then
         return false
     end
     if self.document_path == file_path then
         self.last_page = tonumber(current_page) or self.last_page
+        if skip_initial_check then
+            self:_cancelInitial()
+            self.last_check_at = self:_now()
+        end
         return false
     end
     self:_cancelInitial()
@@ -147,6 +151,10 @@ function AutoSync:onReaderReady(file_path, current_page)
     self.page_changes = 0
     self.suspended = false
     self.awaiting_network = false
+    if skip_initial_check then
+        self.last_check_at = self:_now()
+        return true
+    end
     self.ui:scheduleIn(0.1, self.initial_task)
     return true
 end

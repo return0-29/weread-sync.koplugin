@@ -316,7 +316,7 @@ function WeReadSync:fetchBookshelfSource(_, drill, offset, limit)
     return records, #books
 end
 
-function WeReadSync:startAutoSyncForCurrentBook()
+function WeReadSync:startAutoSyncForCurrentBook(skip_initial_check)
     if not self.auto_sync or not self.ui or not self.ui.document then return end
     local enabled = self.settings:get("auto_sync", false) == true
     self.auto_sync:setEnabled(enabled)
@@ -326,7 +326,7 @@ function WeReadSync:startAutoSyncForCurrentBook()
         local ok, value = pcall(self.ui.getCurrentPage, self.ui)
         if ok then page = value end
     end
-    self.auto_sync:onReaderReady(self.ui.document.file, page)
+    self.auto_sync:onReaderReady(self.ui.document.file, page, skip_initial_check)
 end
 
 function WeReadSync:onReaderReady()
@@ -854,12 +854,24 @@ function WeReadSync:unbindCurrentBook()
     UIManager:show(dialog)
 end
 
-function WeReadSync:showCheckpointChoiceDialog(checkpoint, current_position)
+function WeReadSync:showCheckpointChoiceDialog(checkpoint, current_position, on_resolved)
     local dialog
     local file_path = checkpoint.file_path
     local generation = self.sync_generation
+    local function finish_resolved(message)
+        if type(on_resolved) == "function" then
+            local ok, err = pcall(on_resolved)
+            if not ok then
+                logger.err("WeReadSync: unable to continue after checkpoint choice", tostring(err))
+                self:showInfo(_("暂存进度已处理，但无法继续同步。请重试手动同步。"))
+            end
+        else
+            self:showInfo(message)
+            self:startAutoSyncForCurrentBook()
+        end
+    end
     local function finish_choice(choice)
-        UIManager:close(dialog)
+        pcall(UIManager.close, UIManager, dialog)
         if not self.ui or not self.ui.document or self.ui.document.file ~= file_path
             or self.sync_generation ~= generation then
             return
@@ -891,12 +903,10 @@ function WeReadSync:showCheckpointChoiceDialog(checkpoint, current_position)
             end
             self.settings:clearPendingCheckpoint(file_path)
             self.last_position_snapshot = Position.fromUI(self.ui)
-            self:showInfo(string.format(_("已恢复关闭书籍时的进度：%.2f%%。"), checkpoint.percent))
-            self:startAutoSyncForCurrentBook()
+            finish_resolved(string.format(_("已恢复关闭书籍时的进度：%.2f%%。"), checkpoint.percent))
         elseif choice == "keep" then
             self.settings:clearPendingCheckpoint(file_path)
-            self:showInfo(_("已保留当前阅读位置，关闭时的进度记录已清除。"))
-            self:startAutoSyncForCurrentBook()
+            finish_resolved(_("已保留当前阅读位置，关闭时的进度记录已清除。"))
         end
         -- "later" deliberately keeps the checkpoint and postpones automatic checks
         -- until the next time this book is opened.
@@ -916,17 +926,29 @@ function WeReadSync:showCheckpointChoiceDialog(checkpoint, current_position)
     }
     UIManager:show(dialog)
 end
-function WeReadSync:showSyncChoiceDialog(snapshot)
+function WeReadSync:showSyncChoiceDialog(snapshot, on_resolved)
     local dialog
     local has_web_login = Cookie.hasLogin(self.settings:getWebCookies())
-    local function resolve(choice)
-        UIManager:close(dialog)
-        self.sync_manager:resolve(self.ui, snapshot, choice, function(result, err)
+    local choice_in_progress = false
+    local callback_called = false
+    local resume_called = false
+    local function resume_after_choice()
+        if resume_called then return end
+        resume_called = true
+        if type(on_resolved) == "function" then
+            local ok, err = pcall(on_resolved)
+            if not ok then
+                logger.err("WeReadSync: post-sync resume failed", tostring(err))
+            end
+        end
+    end
+    local function on_result(result, err)
+        if callback_called then return end
+        callback_called = true
+        local ok, display_err = pcall(function()
             if not result then
                 self:showInfo(_("同步操作失败：") .. tostring(err))
-                return
-            end
-            if result.action == "uploaded" then
+            elseif result.action == "uploaded" then
                 self:showInfo(string.format(
                     _("已选择本地进度，微信读书已接受上报。\n本地进度：%.2f%%\n阅读时长 rt：0"),
                     result.percent
@@ -940,6 +962,27 @@ function WeReadSync:showSyncChoiceDialog(snapshot)
                 self:showInfo(_("已暂不处理，本地和云端进度均未修改。"))
             end
         end)
+        if not ok then
+            logger.err("WeReadSync: unable to display sync result", tostring(display_err))
+        end
+        resume_after_choice()
+    end
+    local function resolve(choice)
+        if choice_in_progress then return end
+        choice_in_progress = true
+        pcall(UIManager.close, UIManager, dialog)
+        local ui = self.ui
+        if not ui or not ui.document or ui.document.file ~= snapshot.file_path then
+            on_result(nil, "document_changed")
+            return
+        end
+        local ok, started = pcall(self.sync_manager.resolve,
+            self.sync_manager, ui, snapshot, choice, on_result)
+        if not ok then
+            on_result(nil, "sync_resolution_exception: " .. tostring(started))
+        elseif started == false and not callback_called then
+            on_result(nil, "sync_resolution_not_started")
+        end
     end
 
     local buttons = {}
@@ -989,14 +1032,40 @@ function WeReadSync:syncCurrentBook(options)
     local automatic = options.automatic == true
     local request_generation = self.sync_generation or 0
     local request_path = self.ui and self.ui.document and self.ui.document.file
-    if request_path and self.settings:getPendingCheckpoint(request_path) then
-        if not automatic then self:showInfo(_("请先处理上次关闭书籍时暂存的进度，再进行云端同步。")) end
+    local resume_auto_sync = options.resume_auto_sync == true
+    local resumed_auto_sync = false
+    local function resumeAutoSyncAfterCheckpoint()
+        if resumed_auto_sync or not resume_auto_sync then return end
+        resumed_auto_sync = true
+        if self.ui and self.ui.document and self.ui.document.file == request_path then
+            self:startAutoSyncForCurrentBook(true)
+        end
+    end
+    local pending_checkpoint = request_path and self.settings:getPendingCheckpoint(request_path)
+    if pending_checkpoint and not options.checkpoint_resolved then
+        if not automatic then
+            local current, position_err = Position.fromUI(self.ui)
+            if not current then
+                self:showInfo(_("无法读取当前阅读位置：") .. tostring(position_err))
+                return
+            end
+            self:showCheckpointChoiceDialog(pending_checkpoint, current, function()
+                self:syncCurrentBook({
+                    checkpoint_resolved = true,
+                    resume_auto_sync = self.settings:get("auto_sync", false) == true,
+                })
+            end)
+        end
         return
     end
     if self.settings:get("api_key", "") == "" then
         if not automatic then self:showInfo(_("请先设置微信读书 Skill API Key。")) end
+        resumeAutoSyncAfterCheckpoint()
         return
     end
+    -- A checkpoint choice resumes the explicit manual sync. Reattach automatic
+    -- page tracking without scheduling a duplicate initial cloud inspection.
+    resumeAutoSyncAfterCheckpoint()
     if not automatic then self:showInfo(_("正在检查当前书籍绑定和云端进度……")) end
     self.sync_manager:inspect(self.ui, function(snapshot, err)
         -- Ignore replies belonging to a document that has since closed or changed.
@@ -1007,16 +1076,19 @@ function WeReadSync:syncCurrentBook(options)
         end
         if not snapshot then
             if not automatic then self:showInfo(_("同步检查失败：") .. tostring(err)) end
+            resumeAutoSyncAfterCheckpoint()
             return
         end
         if snapshot.status == "unbound" then
             if not automatic then self:showInfo(_("当前本地书籍尚未绑定微信读书书籍，请先从微信读书书架选择并绑定。")) end
+            resumeAutoSyncAfterCheckpoint()
             return
         end
         if snapshot.status == "file_changed" then
             if not automatic then
                 self:showInfo(_("检测到当前路径下的书籍文件内容与绑定时不同。为防止把进度同步到错误书籍，请重新绑定当前文件。"))
             end
+            resumeAutoSyncAfterCheckpoint()
             return
         end
         if snapshot.status == "same" then
@@ -1028,10 +1100,11 @@ function WeReadSync:syncCurrentBook(options)
                     snapshot.cloud_position_percent or snapshot.cloud_percent
                 ))
             end
+            resumeAutoSyncAfterCheckpoint()
             return
         end
         -- Automatic mode still requires an explicit choice whenever progress differs.
-        self:showSyncChoiceDialog(snapshot)
+        self:showSyncChoiceDialog(snapshot, resumeAutoSyncAfterCheckpoint)
     end)
 end
 

@@ -56,12 +56,12 @@ local function createCover(path, width, height, loaded)
 end
 
 local function createCard(menu, item, width, height, cover_width, cover_height)
-    local padding = Screen:scaleBySize(6)
+    local padding = Screen:scaleBySize(4)
     local text_width = math.max(1, width - 2 * padding)
-    local title_height = Screen:scaleBySize(42)
-    local author_height = Screen:scaleBySize(24)
-    local category_height = Screen:scaleBySize(20)
-    local gap = Screen:scaleBySize(5)
+    local title_height = Screen:scaleBySize(34)
+    local author_height = Screen:scaleBySize(20)
+    local category_height = Screen:scaleBySize(16)
+    local gap = Screen:scaleBySize(3)
     local top_label = item.is_top and (_("置顶") .. " · ") or ""
     local title_text = top_label .. tostring(item.title or item.book_id or "")
     local category_text = tostring(item.category or "")
@@ -79,7 +79,8 @@ local function createCard(menu, item, width, height, cover_width, cover_height)
                 text = title_text,
                 width = text_width,
                 height = title_height,
-                face = Font:getFace("infofont", 20),
+                face = Font:getFace("infofont", 18),
+                bold = true,
                 alignment = "center",
                 height_adjust = true,
                 height_overflow_show_ellipsis = true,
@@ -90,7 +91,7 @@ local function createCard(menu, item, width, height, cover_width, cover_height)
             TextWidget:new{
                 text = tostring(item.author or ""),
                 max_width = text_width,
-                face = Font:getFace("smallinfofont", 16),
+                face = Font:getFace("smallinfofont", 14),
                 alignment = "center",
             },
         },
@@ -99,7 +100,7 @@ local function createCard(menu, item, width, height, cover_width, cover_height)
             TextWidget:new{
                 text = category_text,
                 max_width = text_width,
-                face = Font:getFace("smallinfofont", 14),
+                face = Font:getFace("smallinfofont", 12),
                 alignment = "center",
                 fgcolor = Blitbuffer.COLOR_DARK_GRAY,
             },
@@ -137,9 +138,8 @@ local function createCard(menu, item, width, height, cover_width, cover_height)
 end
 
 function ShelfMenu:init()
-    local screen_width, screen_height = Screen:getWidth(), Screen:getHeight()
-    self.grid_columns = screen_width >= 1300 and 4 or (screen_width >= 650 and 3 or 2)
-    self.grid_rows = screen_height >= 700 and 2 or 1
+    self.grid_columns = 3
+    self.grid_rows = 4
     self.grid_page_size = self.grid_columns * self.grid_rows
     self.items_per_page = self.grid_page_size
     self.items_per_page_default = self.grid_page_size
@@ -162,8 +162,9 @@ function ShelfMenu:updateItems(select_number, no_recalculate_dimen)
     local cell_width = math.floor((self.inner_dimen.w - 2 * Size.padding.fullscreen
         - (columns - 1) * Size.span.horizontal_default) / columns)
     local cell_height = math.floor(self.available_height / rows)
-    local text_budget = Screen:scaleBySize(42 + 24 + 20 + 32)
-    local cover_height = math.max(Screen:scaleBySize(90), cell_height - text_budget)
+    local text_budget = Screen:scaleBySize(34 + 20 + 16 + 24)
+    local cover_height = math.max(Screen:scaleBySize(52),
+        math.min(Screen:scaleBySize(140), cell_height - text_budget))
     local cover_width = math.min(cell_width - 2 * Screen:scaleBySize(12),
         math.floor(cover_height / 1.45))
     cover_width = math.max(Screen:scaleBySize(50), cover_width)

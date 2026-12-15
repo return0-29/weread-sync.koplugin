@@ -30,27 +30,8 @@ local SyncManager = require("weread_sync/sync_manager")
 local Identity = require("weread_sync/identity")
 local AutoSync = require("weread_sync/auto_sync")
 local Checkpoint = require("weread_sync/checkpoint")
-
-local function prepareShelfBooks(books)
-    books = type(books) == "table" and books or {}
-    for _, book in ipairs(books) do
-        local raw = type(book.raw) == "table" and book.raw or {}
-        book.is_top = raw.isTop == true or tonumber(raw.isTop) == 1
-        book.read_update_time = tonumber(raw.readUpdateTime) or tonumber(raw.updateTime) or 0
-        book.cover_url = Protocol.normalize_cover_url(book.cover)
-        local cache_ok, path = pcall(CoverCache.getCachedPath, CoverCache, book.book_id)
-        if cache_ok then book.cover_path = path end
-        book.cover_loaded = book.cover_path ~= nil or not book.cover_url
-    end
-    table.sort(books, function(a, b)
-        if a.is_top ~= b.is_top then return a.is_top end
-        if a.read_update_time ~= b.read_update_time then
-            return a.read_update_time > b.read_update_time
-        end
-        return tostring(a.title):lower() < tostring(b.title):lower()
-    end)
-    return books
-end
+local ShelfBooks = require("weread_sync/shelf_books")
+local SimpleUI = require("weread_sync/simpleui_bridge")
 
 local WeReadSync = WidgetContainer:extend{
     name = "weread_sync",
@@ -81,6 +62,9 @@ function WeReadSync:init()
     })
     self.auto_sync:setEnabled(self.settings:get("auto_sync", false))
     self.ui.menu:registerToMainMenu(self)
+    -- Optional SimpleUI integration: registers quick actions and home screen
+    -- modules. Silently does nothing when SimpleUI is not installed.
+    SimpleUI.attach()
 end
 
 function WeReadSync:startAutoSyncForCurrentBook(skip_initial_check)
@@ -282,7 +266,7 @@ function WeReadSync:showBookShelf()
                 self:showInfo(_("读取微信读书书架失败：") .. tostring(shelf_err))
                 return
             end
-            local books = prepareShelfBooks(shelf.books or {})
+            local books = ShelfBooks.prepare(shelf.books or {})
             if #books == 0 then
                 self:showInfo(_("微信读书书架没有可显示的电子书。"))
                 return
@@ -321,16 +305,7 @@ function WeReadSync:showBookShelf()
                 local page_size = picker.grid_page_size or picker.perpage or 12
                 local first = ((picker.page or 1) - 1) * page_size + 1
                 local last = math.min(#books, first + page_size - 1)
-                local records = {}
-                for index = first, last do
-                    local book = books[index]
-                    if book and not book.cover_path and not book.cover_loaded and book.cover_url then
-                        records[#records + 1] = {
-                            book_id = book.book_id,
-                            cover_url = book.cover_url,
-                        }
-                    end
-                end
+                local records = ShelfBooks.missingCoverRecords(books, first, last)
                 if #records == 0 then return end
 
                 download_running = true

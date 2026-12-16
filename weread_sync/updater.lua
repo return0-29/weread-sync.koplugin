@@ -117,7 +117,12 @@ function Updater.safe_relative(entry_path)
     for segment in rel:gmatch("[^/]+") do
         if segment == ".." or segment == "." then return nil, "path_traversal" end
     end
-    if rel:sub(1, 1) == "." or rel:match("/%.") then return nil, "hidden_entry" end
+    -- 拒绝 .git 版本控制元数据（可能含凭据/hooks）。普通隐藏文件（如
+    -- .gitignore）无害且发布包里可能带，不应因此拒绝整个更新。
+    for segment in rel:gmatch("[^/]+") do
+        if segment == ".git" or segment:sub(1, 5) == ".git/" then return nil, "git_metadata" end
+    end
+    if rel:sub(1, 5) == ".git/" or rel == ".git" then return nil, "git_metadata" end
     return rel
 end
 

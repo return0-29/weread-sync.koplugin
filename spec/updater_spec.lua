@@ -82,7 +82,8 @@ eq(Updater.safe_relative("weread-sync.koplugin\\main.lua"), "main.lua", "backsla
 eq(Updater.safe_relative("weread-sync.koplugin/../evil"), nil)
 eq(Updater.safe_relative("/weread-sync.koplugin/main.lua"), nil)
 eq(Updater.safe_relative("other/main.lua"), nil)
-eq(Updater.safe_relative("weread-sync.koplugin/.git/config"), nil)
+eq(Updater.safe_relative("weread-sync.koplugin/.git/config"), nil, "git metadata rejected")
+eq(Updater.safe_relative("weread-sync.koplugin/.gitignore"), ".gitignore", "harmless hidden file allowed")
 eq(Updater.safe_relative("weread-sync.koplugin/main.lua/"), nil)
 
 -- ── 安装计划 ───────────────────────────────────────────────────────────────

@@ -29,6 +29,8 @@ local ShelfBooks = require("weread_sync/shelf_books")
 local ShelfView = require("weread_sync/shelf_view")
 local LocalShelf = require("weread_sync/local_shelf")
 local SimpleUI = require("weread_sync/simpleui_bridge")
+local Updater = require("weread_sync/updater")
+local DataStorage = require("datastorage")
 
 local WeReadSync = WidgetContainer:extend{
     name = "weread_sync",
@@ -58,6 +60,22 @@ function WeReadSync:init()
         is_online = function() return NetworkMgr:isOnline() end,
     })
     self.auto_sync:setEnabled(self.settings:get("auto_sync", false))
+
+    -- OTA 自更新组件。当前版本来自 _meta.lua；plugin_path 由 pluginloader 注入
+    -- 到实例（self.path）。任何一步失败都不影响插件其他功能。
+    local version = "0.0.0"
+    local ok_meta, meta = pcall(require, "_meta")
+    if ok_meta and type(meta) == "table" and meta.version then
+        version = tostring(meta.version)
+    end
+    self.current_version = version
+    self.updater = Updater:new({
+        current_version = version,
+        plugin_path = self.path,
+        data_dir = DataStorage:getDataDir(),
+        timeout = 15,
+    })
+
     self.ui.menu:registerToMainMenu(self)
     -- Optional SimpleUI integration: registers quick actions and home screen
     -- modules. Silently does nothing when SimpleUI is not installed.
@@ -1159,6 +1177,182 @@ function WeReadSync:showWebSessionStatus()
     self:showInfo(table.concat(lines, "\n"))
 end
 
+-- ---------------------------------------------------------------------------
+-- OTA 自更新
+-- ---------------------------------------------------------------------------
+
+-- 检查 GitHub 上的最新正式版。results 回到 UI 线程后再决定是否提示。
+function WeReadSync:checkForUpdates(manual)
+    if not self.updater then
+        if manual then self:showInfo(_("更新组件不可用。")) end
+        return
+    end
+    if manual and not NetworkMgr:isOnline() then
+        -- 手动检查尊重 KOReader 的联网提示流程；自动检查则静默跳过。
+        NetworkMgr:promptWifiOn()
+        self:showInfo(_("请联网后再检查更新。"))
+        return
+    end
+    local busy
+    if manual then
+        busy = self:showBusyDialog(_("检查更新"), _("正在连接 GitHub 获取最新版本……"))
+    end
+    local started, start_err = pcall(self.updater.checkAsync, self.updater, function(result, err)
+        if busy then busy.close() end
+        if not result then
+            if manual then
+                self:showInfo(_("检查更新失败：") .. tostring(err))
+            end
+            return
+        end
+        self.latest_release = result
+        if not Updater.is_newer(result.version, self.current_version) then
+            if manual then
+                self:showInfo(string.format(_("已是最新版本（%s）。"), self.current_version))
+            end
+            return
+        end
+        self:showUpdateDialog(result)
+    end)
+    if not started and manual then
+        if busy then busy.close() end
+        self:showInfo(_("无法开始检查更新：") .. tostring(start_err))
+    end
+end
+
+-- 显示"发现新版本"对话框，列出版本与更新说明，用户确认后下载安装。
+function WeReadSync:showUpdateDialog(result)
+    local notes = result.notes or ""
+    if #notes > 600 then notes = notes:sub(1, 600) .. "…" end
+    local message = string.format(_("发现新版本 %s\n当前版本 %s"), result.version, self.current_version)
+    if notes ~= "" then message = message .. "\n\n" .. notes end
+    local dialog
+    local buttons = {
+        {
+            {
+                text = _("下载并安装"),
+                callback = function()
+                    UIManager:close(dialog)
+                    self:downloadAndInstall(result)
+                end,
+            },
+        },
+        {
+            {
+                text = _("稍后"),
+                callback = function() UIManager:close(dialog) end,
+            },
+        },
+    }
+    if result.html_url and result.html_url ~= "" then
+        buttons[#buttons + 1] = {
+            {
+                text = _("打开发布页"),
+                callback = function()
+                    UIManager:close(dialog)
+                    local ok = pcall(function()
+                        local SocketUtil = require("socketutil")
+                        SocketUtil:open_url(result.html_url)
+                    end)
+                    if not ok then self:showInfo(_("无法打开链接：") .. result.html_url) end
+                end,
+            },
+        }
+    end
+    dialog = ButtonDialog:new{
+        title = _("插件更新"),
+        buttons = buttons,
+    }
+    -- 说明文字放进可滚动区域，避免长文本溢出屏幕。
+    local ScrollTextWidget = require("ui/widget/scrolltextwidget")
+    dialog:addWidget(ScrollTextWidget:new{
+        text = message,
+        width = math.max(Screen:scaleBySize(120), Screen:getWidth() - Screen:scaleBySize(140)),
+        height = math.min(Screen:getHeight() * 0.5, Screen:scaleBySize(420)),
+        face = Font:getFace("infofont"),
+        scroll_by_pan = true,
+    })
+    UIManager:show(dialog)
+end
+
+-- 下载 zip 并安装，完成后提示重启 KOReader 生效。
+function WeReadSync:downloadAndInstall(result)
+    if not result.download_url or result.download_url == "" then
+        self:showInfo(_("该版本没有可下载的插件包，请前往发布页手动下载。"))
+        return
+    end
+    local dest = self.updater.data_dir .. "/weread-sync-update-" .. result.version .. ".zip"
+    local busy = self:showBusyDialog(_("下载更新包"), _("正在下载 ") .. result.asset_name)
+    local started, start_err = pcall(self.updater.downloadAsync, self.updater, result.download_url, dest, function(zip_path, err)
+        if busy then busy.close() end
+        if not zip_path then
+            self:showInfo(_("下载更新包失败：") .. tostring(err))
+            return
+        end
+        local install_busy = self:showBusyDialog(_("安装更新"), _("正在解压并安装，请勿中断……"))
+        -- install 是本地同步操作，放到下一 tick 执行，让忙碌对话框先绘制。
+        UIManager:nextTick(function()
+            local backup, ierr = Updater.install_sync(zip_path, self.updater.plugin_path, self.updater.data_dir)
+            if install_busy then install_busy.close() end
+            if not backup then
+                local msg = tostring(ierr)
+                if msg == "development_install" then
+                    self:showInfo(_("检测到开发版安装（含 .git），为避免覆盖工作区，未自动更新。请手动 git pull。"))
+                else
+                    self:showInfo(_("安装失败，已尝试回滚：") .. msg)
+                end
+                return
+            end
+            self:showRestartPrompt()
+        end)
+    end)
+    if not started then
+        if busy then busy.close() end
+        self:showInfo(_("无法开始下载：") .. tostring(start_err))
+    end
+end
+
+-- 安装成功后提示重启（Lua 模块有缓存，必须重启才生效）。
+function WeReadSync:showRestartPrompt()
+    local dialog
+    dialog = ButtonDialog:new{
+        title = _("更新已安装"),
+        buttons = {
+            {
+                {
+                    text = _("立即重启 KOReader"),
+                    callback = function()
+                        UIManager:close(dialog)
+                        UIManager:restartKOReader()
+                    end,
+                },
+            },
+            {
+                {
+                    text = _("稍后重启"),
+                    callback = function() UIManager:close(dialog) end,
+                },
+            },
+        },
+    }
+    dialog:addWidget(require("ui/widget/textwidget"):new{
+        text = _("插件文件已更新，需要重启 KOReader 才能加载新版本。"),
+        face = Font:getFace("infofont"),
+        max_width = Screen:getWidth() - Screen:scaleBySize(140),
+    })
+    UIManager:show(dialog)
+end
+
+-- 从 .bak 回滚到上一版本。
+function WeReadSync:rollbackUpdate()
+    local ok, err = Updater.rollback_sync(self.updater.plugin_path, self.updater.data_dir)
+    if not ok then
+        self:showInfo(_("回滚失败：") .. tostring(err))
+        return
+    end
+    self:showRestartPrompt()
+end
+
 function WeReadSync:addToMainMenu(menu_items)
     menu_items.weread_sync = {
         text = _("微信读书进度同步"),
@@ -1171,6 +1365,14 @@ function WeReadSync:addToMainMenu(menu_items)
             {
                 text = _("书架"),
                 callback = function() self:showBookShelf() end,
+            },
+            {
+                text = _("检查更新"),
+                callback = function() self:checkForUpdates(true) end,
+            },
+            {
+                text = _("回滚到上一版本"),
+                callback = function() self:rollbackUpdate() end,
             },
             {
                 text = _("手动设置 Skill API Key"),

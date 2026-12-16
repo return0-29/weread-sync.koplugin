@@ -39,6 +39,14 @@ local ShelfView = WidgetContainer:extend{
 }
 
 local TAB_HEIGHT = function() return Screen:scaleBySize(44) end
+-- 搜索条 FrameContainer 的实际占位高度，须与 buildSearchBar 保持一致。
+-- init 用它扣减 menu 高度，否则外层 VerticalGroup 会超出屏幕，导致
+-- 最后一行封面与底部翻页栏被裁掉。
+local SEARCH_HEIGHT = function()
+    local bar_h = Screen:scaleBySize(44)
+    local pad = Screen:scaleBySize(6)
+    return bar_h + 2 * pad + Screen:scaleBySize(6)
+end
 
 -- ---------------------------------------------------------------------------
 -- 数据辅助
@@ -71,8 +79,11 @@ function ShelfView:init()
     local screen_w = Screen:getWidth()
     local screen_h = Screen:getHeight()
     local tab_h = TAB_HEIGHT()
+    local search_h = SEARCH_HEIGHT()
     self.menu_w = screen_w
-    self.menu_h = screen_h - tab_h
+    -- 顶部 tab 栏 + 搜索条都占位，menu 高度必须把两者都扣掉，
+    -- 否则网格最后一行和底部翻页栏会被挤出屏幕。
+    self.menu_h = screen_h - tab_h - search_h
     self.dimen = Geom:new{ x = 0, y = 0, w = screen_w, h = screen_h }
 
     self.menu = ShelfMenu:new{

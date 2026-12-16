@@ -104,4 +104,23 @@ function ShelfBooks.filterLocal(books, keyword)
     return out
 end
 
+--- Filters the account's own WeRead shelf books by a keyword
+-- (title / author, case-insensitive). Unlike the bookstore search, this only
+-- narrows the books already present in the user's shelf, so every result keeps
+-- its book_id and can be opened / bound directly. Returns a new list.
+function ShelfBooks.filterCloud(books, keyword)
+    keyword = tostring(keyword or ""):gsub("^%s+", ""):gsub("%s+$", ""):lower()
+    if keyword == "" then return books end
+    local out = {}
+    for _, book in ipairs(books or {}) do
+        local title = tostring(book.title or ""):lower()
+        local author = tostring(book.author or ""):lower()
+        if title:find(keyword, 1, true)
+            or (author ~= "" and author:find(keyword, 1, true)) then
+            out[#out + 1] = book
+        end
+    end
+    return out
+end
+
 return ShelfBooks

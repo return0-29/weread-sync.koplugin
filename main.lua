@@ -4,13 +4,9 @@ local InfoMessage = require("ui/widget/infomessage")
 local ButtonDialog = require("ui/widget/buttondialog")
 local InputDialog = require("ui/widget/inputdialog")
 local ProgressbarDialog = require("ui/widget/progressbardialog")
-local ImageWidget = require("ui/widget/imagewidget")
-local HorizontalGroup = require("ui/widget/horizontalgroup")
-local HorizontalSpan = require("ui/widget/horizontalspan")
 local ScrollTextWidget = require("ui/widget/scrolltextwidget")
 local Font = require("ui/font")
 local Screen = require("device").screen
-local Size = require("ui/size")
 local UIManager = require("ui/uimanager")
 local NetworkMgr = require("ui/network/manager")
 local _ = require("gettext")
@@ -18,7 +14,6 @@ local logger = require("logger")
 local Settings = require("weread_sync/settings")
 local API = require("weread_sync/api")
 local Protocol = require("weread_sync/protocol")
-local CoverCache = require("weread_sync/cover_cache")
 local ShelfMenu = require("weread_sync/shelf_menu")
 local Position = require("weread_sync/position")
 local Cookie = require("weread_sync/cookie")
@@ -364,8 +359,16 @@ function WeReadSync:showBookShelf()
     UIManager:show(view)
 end
 function WeReadSync:showBookDetails(book)
+    book = type(book) == "table" and book or {}
     local book_id = tostring(book.book_id or "")
+    local book_title = tostring(book.title or "")
+
+    -- 缺少 bookId 时，若有书名，先通过官方搜索接口补全 bookId。
     if book_id == "" then
+        if book_title ~= "" then
+            self:resolveBookIdByTitle(book, book_title)
+            return
+        end
         self:showInfo(_("该书目缺少 bookId，无法读取详情。"))
         return
     end
@@ -392,6 +395,9 @@ function WeReadSync:showBookDetails(book)
         end
         if record.wordCount then
             details[#details + 1] = _("字数：") .. tostring(record.wordCount)
+        end
+        if record.newRating then
+            details[#details + 1] = _("评分：") .. string.format("%.1f", tonumber(record.newRating) / 10)
         end
         local detail_text = table.concat(details, "\n")
         if detail_text ~= "" then detail_text = detail_text .. "\n\n" end
@@ -437,53 +443,21 @@ function WeReadSync:showBookDetails(book)
             title = title .. (author ~= "" and ("\n" .. author) or ""),
             buttons = buttons,
         }
-        local available_width = dialog:getAddedWidgetAvailableWidth()
-        local cover_path
-        local cache_ok, cached_path = pcall(CoverCache.getCachedPath, CoverCache, book_id)
-        if cache_ok then cover_path = cached_path end
-        local detail_widget_added = false
-        if cover_path then
-            local cover_width = math.min(Screen:scaleBySize(140), math.floor(available_width * 0.34))
-            local cover_height = math.floor(cover_width * 1.45)
-            local cover_ok, cover = pcall(function()
-                return ImageWidget:new{
-                    file = cover_path,
-                    width = cover_width,
-                    height = cover_height,
-                    scale_factor = 0,
-                    original_in_nightmode = false,
-                }
-            end)
-            if cover_ok then
-                local text_width = math.max(Screen:scaleBySize(120), available_width
-                    - cover_width - Size.span.horizontal_default - Screen:scaleBySize(18))
-                dialog:addWidget(HorizontalGroup:new{
-                    align = "top",
-                    cover,
-                    HorizontalSpan:new{ width = Size.span.horizontal_default },
-                    ScrollTextWidget:new{
-                        text = detail_text,
-                        width = text_width,
-                        height = math.min(Screen:getHeight() * 0.42, Screen:scaleBySize(390)),
-                        scroll_by_pan = true,
-                        face = Font:getFace("infofont"),
-                    },
-                })
-                detail_widget_added = true
-            else
-                logger.warn("WeReadSync: cached bookshelf cover is invalid", tostring(cover))
-            end
-        end
-        if not detail_widget_added then
-            dialog:addWidget(ScrollTextWidget:new{
-                text = detail_text,
-                width = available_width,
-                height = math.min(Screen:getHeight() * 0.48, Screen:scaleBySize(440)),
-                face = Font:getFace("infofont"),
-                scroll_by_pan = true,
-            })
-        end
+        -- 先显示再追加正文，避免依赖尚未布局的可用宽度。
+        -- 正文仅用文字、不嵌封面缩略图，规避 Android 端 native 渲染崩溃。
         UIManager:show(dialog)
+        local width = math.max(Screen:scaleBySize(120),
+            Screen:getWidth() - 2 * Screen:scaleBySize(24))
+        local add_ok, add_err = pcall(dialog.addWidget, dialog, ScrollTextWidget:new{
+            text = detail_text,
+            width = width,
+            height = math.min(Screen:getHeight() * 0.5, Screen:scaleBySize(440)),
+            scroll_by_pan = true,
+            face = Font:getFace("infofont"),
+        })
+        if not add_ok then
+            logger.warn("WeReadSync: unable to attach book details widget", tostring(add_err))
+        end
     end
 
     local cached = self.book_info_cache[book_id]
@@ -517,6 +491,51 @@ function WeReadSync:showBookDetails(book)
             self:showInfo(_("无法显示书籍详情：") .. tostring(callback_err))
         end
     end)
+end
+
+-- 缺少 bookId 时通过官方书城搜索按书名定位，取标题完全匹配的结果
+-- （否则取第一个），补全 bookId 后继续打开详情。
+function WeReadSync:resolveBookIdByTitle(book, title)
+    local busy = self:showBusyDialog(_("正在查找书籍"),
+        string.format(_("正在通过书名查找《%s》……"), tostring(title)))
+    local started, start_err = pcall(self.api.searchBooksAsync, self.api, title,
+        { scope = 10 }, function(result, err)
+            busy.close()
+            local ok, callback_err = pcall(function()
+                if not result or type(result.books) ~= "table" or #result.books == 0 then
+                    self:showInfo(_("未能通过书名找到该书，无法读取详情。"))
+                    return
+                end
+                local matched
+                local lt = tostring(title):lower()
+                for _, candidate in ipairs(result.books) do
+                    local ct = tostring(candidate.title or ""):lower()
+                    if ct ~= "" and ct == lt then
+                        matched = candidate
+                        break
+                    end
+                end
+                matched = matched or result.books[1]
+                book.book_id = tostring(matched.book_id or "")
+                book.title = tostring(matched.title or title)
+                if not book.author or book.author == "" then
+                    book.author = tostring(matched.author or "")
+                end
+                if book.book_id == "" then
+                    self:showInfo(_("官方搜索未能返回该书 bookId，无法读取详情。"))
+                    return
+                end
+                self:showBookDetails(book)
+            end)
+            if not ok then
+                logger.err("WeReadSync: resolve book id failed", tostring(callback_err))
+                self:showInfo(_("无法查找书籍：") .. tostring(callback_err))
+            end
+        end)
+    if not started then
+        busy.close()
+        self:showInfo(_("无法开始查找书籍：") .. tostring(start_err))
+    end
 end
 
 function WeReadSync:bindShelfBookToCurrentDocument(book, record)

@@ -154,5 +154,35 @@ local en = ShelfBooks.filterLocal({
 }, "three-body")
 assert(#en == 1 and en[1].title == "The Three-Body Problem")
 
+-- ── 微信读书书架内搜索过滤（书名 / 作者，大小写不敏感）────────────────
+local cloud = {
+    { book_id = "C1", title = "三体", author = "刘慈欣" },
+    { book_id = "C2", title = "三体2：黑暗森林", author = "刘慈欣" },
+    { book_id = "C3", title = "活着", author = "余华" },
+}
+local c_by_title = ShelfBooks.filterCloud(cloud, "三体")
+assert(#c_by_title == 2, "书名子串命中两本")
+assert(c_by_title[1].book_id == "C1")
+
+local c_by_author = ShelfBooks.filterCloud(cloud, "刘慈欣")
+assert(#c_by_author == 2, "作者命中两本")
+assert(c_by_author[1].book_id == "C1")
+
+local c_single = ShelfBooks.filterCloud(cloud, "余华")
+assert(#c_single == 1 and c_single[1].book_id == "C3")
+
+assert(#ShelfBooks.filterCloud(cloud, "不存在") == 0)
+
+-- 空关键词原样返回（不复制、不过滤）。
+assert(ShelfBooks.filterCloud(cloud, "") == cloud)
+assert(ShelfBooks.filterCloud(cloud, "  ") == cloud)
+
+-- 大小写不敏感。
+local en_cloud = ShelfBooks.filterCloud({
+    { book_id = "E1", title = "The Three-Body Problem", author = "Cixin Liu" },
+    { book_id = "E2", title = "活着", author = "余华" },
+}, "three-body")
+assert(#en_cloud == 1 and en_cloud[1].book_id == "E1")
+
 restore()
 print("shelf_books_spec: OK")

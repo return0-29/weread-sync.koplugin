@@ -3,7 +3,7 @@
 -- 本地书架列出 KOReader 阅读历史里的本地书，用封面网格展示，
 -- 顶部搜索框按书名/作者本地过滤（不发网络请求）；
 -- 微信读书书架用封面网格展示云端书（仅展示，已关联的带角标），
--- 顶部搜索框走官方 Skills 接口 /store/search 搜索书城。
+-- 顶部搜索框只在本账号书架内按书名/作者过滤（不发书城搜索请求）。
 --
 -- 所有业务动作（详情、关联、同步）都回传给 host（WeReadSync 实例），
 -- 本视图只负责组织数据与渲染，不复制业务逻辑。
@@ -67,7 +67,6 @@ function ShelfView:init()
     self.cloud_busy = nil
     self.local_keyword = nil
     self.cloud_keyword = nil
-    self.cloud_search_results = nil
 
     local screen_w = Screen:getWidth()
     local screen_h = Screen:getHeight()
@@ -167,11 +166,9 @@ function ShelfView:switchTab(tab)
     else
         self.menu.title = _("微信读书书架")
         if self.cloud_keyword then
-            if self.cloud_search_results then
-                self:renderSearchResults(self.cloud_keyword, self.cloud_search_results)
-            else
-                self:runCloudSearch(self.cloud_keyword)
-            end
+            -- 微信读书书架搜索：只在「本账号书架」里按书名/作者过滤，
+            -- 不请求整个书城，因此结果始终保留 bookId、可直接打开详情。
+            self:runCloudSearch(self.cloud_keyword)
         else
             self:showCloudShelf()
         end
@@ -389,7 +386,6 @@ function ShelfView:clearSearch()
         self:showLocalShelf()
     else
         self.cloud_keyword = nil
-        self.cloud_search_results = nil
         self:showCloudShelf()
     end
     self:rebuildTopBar()
@@ -412,58 +408,67 @@ function ShelfView:runSearch(keyword)
 end
 
 function ShelfView:runCloudSearch(keyword)
+    if self.cloud_books then
+        self:renderCloudFilter(keyword)
+        return
+    end
+    -- 书架尚未加载：先拉取本账号书架，完成后立即按关键词过滤。
     self.menu:showList({
-        { text = string.format(_("正在搜索「%s」……"), keyword), select_enabled = false, dim = true },
+        { text = _("正在获取微信读书书架……"), select_enabled = false, dim = true },
     })
-    local started, start_err = pcall(self.api.searchBooksAsync, self.api, keyword, {}, function(result, err)
-        if self.closed or self.tab ~= "cloud" then return end
-        if not result then
-            self.cloud_search_results = nil
+    if self.cloud_loading then return end
+    self.cloud_loading = true
+    self:showCloudBusy()
+    local started, start_err = pcall(self.api.getShelfAsync, self.api, function(shelf, err)
+        self.cloud_loading = false
+        self:clearCloudBusy()
+        if self.closed then return end
+        if not shelf then
+            self.cloud_error = err
             self.menu:showList({
-                { text = _("搜索服务暂时不可用"), select_enabled = false },
+                { text = _("读取微信读书书架失败"), select_enabled = false },
                 { text = tostring(err or ""), select_enabled = false, dim = true },
+                {
+                    text = _("轻触重试"),
+                    callback = function()
+                        self.cloud_books = nil
+                        self:runCloudSearch(self.cloud_keyword)
+                    end,
+                },
             })
             return
         end
-        self.cloud_search_results = result.books or {}
-        self:renderSearchResults(keyword, self.cloud_search_results)
+        self.cloud_error = nil
+        self.cloud_books = shelf
+        if self.tab == "cloud" and self.cloud_keyword then
+            self:renderCloudFilter(self.cloud_keyword)
+        end
     end)
     if not started then
-        logger.warn("weread_sync: shelf view cloud search failed to start", tostring(start_err))
+        self.cloud_loading = false
+        self:clearCloudBusy()
+        logger.warn("weread_sync: shelf view cloud search shelf load failed to start", tostring(start_err))
     end
 end
 
-function ShelfView:renderSearchResults(keyword, books)
-    if #books == 0 then
+function ShelfView:renderCloudFilter(keyword)
+    local books = ShelfBooks.prepare(self.cloud_books and self.cloud_books.books or {})
+    local matched = ShelfBooks.filterCloud(books, keyword)
+    if #matched == 0 then
         self.menu:showList({
-            { text = string.format(_("没有找到与「%s」相关的结果"), keyword), select_enabled = false, dim = true },
+            { text = string.format(_("微信读书书架中没有与「%s」匹配的书"), keyword), select_enabled = false, dim = true },
             { text = _("轻触上方搜索框可清除关键词"), select_enabled = false, dim = true },
         })
         return
     end
-    local items = {}
-    items[#items + 1] = {
-        text = string.format(_("找到 %d 个结果"), #books),
-        bold = true,
-        select_enabled = false,
-    }
-    for _, book in ipairs(books) do
-        local author = tostring(book.author or "")
-        local rating = tonumber(book.rating)
-        local mandatory = author
-        if rating then
-            mandatory = mandatory ~= "" and (mandatory .. " · " .. string.format("%.1f", rating / 10))
-                or string.format(_("评分 %.1f"), rating / 10)
-        end
-        items[#items + 1] = {
-            text = tostring(book.title or book.book_id or ""),
-            mandatory = mandatory,
-            callback = function()
-                self:callHost("showBookDetails", book)
-            end,
-        }
+    local ids = linkedBookIds(self.settings)
+    for _, book in ipairs(matched) do
+        book.linked = ids[tostring(book.book_id)] == true
     end
-    self.menu:showList(items)
+    self.menu:showGrid(matched, function(menu, book)
+        self:openCloudBook(book)
+    end)
+    self:requestCovers(matched, "cloud", math.min(#matched, 24))
 end
 
 -- ---------------------------------------------------------------------------

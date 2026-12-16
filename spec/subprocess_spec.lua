@@ -1,5 +1,6 @@
 -- subprocess_spec: 验证后台 worker 通过临时文件回传结果，
--- 避免 runInSubProcess 管道缓冲(约64KiB)导致的大响应体死锁。
+-- 避免 runInSubProcess 管道缓冲(约64KiB)导致的大响应体死锁；
+-- 并验证临时目录不可用时小响应降级为直接走管道。
 
 local worker_output
 
@@ -7,7 +8,7 @@ package.preload["ffi/util"] = function()
     return {
         runInSubProcess = function(fn)
             worker_output = nil
-            fn(nil, 77)
+            fn(123, 77) -- child_pid=123, write_fd=77
             return 123, 77
         end,
         writeToFD = function(_, value) worker_output = value end,
@@ -38,9 +39,9 @@ assert(big_err == nil, tostring(big_err))
 assert(type(big_packet) == "table" and big_packet.payload == big,
     "large payload must round-trip through the temp file")
 
--- 临时文件在读取后应被删除（此处校验协议返回的是文件路径而非内容）。
-assert(type(worker_output) == "string" and worker_output:sub(1, 1) ~= "{",
-    "the pipe must carry a temp file path, not the serialised payload")
+-- 管道里应携带临时文件路径（F: 前缀），而不是序列化后的内容。
+assert(type(worker_output) == "string" and worker_output:sub(1, 2) == "F:",
+    "the pipe must carry an F: temp file path, got: " .. tostring(worker_output))
 
 -- 任务抛出异常时，回传 { ok = false, error = ... }。
 local fail_packet, fail_err
@@ -52,5 +53,21 @@ end)
 assert(fail_err == nil, tostring(fail_err))
 assert(type(fail_packet) == "table" and fail_packet.ok == false)
 assert(tostring(fail_packet.error):find("boom", 1, true) ~= nil)
+
+-- 临时目录不可用时，小响应降级为直接走管道（D: 前缀）。
+package.preload["datastorage"] = function()
+    return { getDataDir = function() return "/nonexistent_dir_weread" end }
+end
+local inline_packet, inline_err
+Subprocess.run(function()
+    return { payload = "small" }
+end, function(packet, err)
+    inline_packet, inline_err = packet, err
+end)
+assert(inline_err == nil, tostring(inline_err))
+assert(type(inline_packet) == "table" and inline_packet.payload == "small",
+    "small payload must degrade to the pipe when the temp dir is unavailable")
+assert(type(worker_output) == "string" and worker_output:sub(1, 2) == "D:",
+    "the pipe must carry a D: inline payload, got: " .. tostring(worker_output))
 
 print("subprocess_spec: OK")

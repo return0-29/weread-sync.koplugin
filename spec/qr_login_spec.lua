@@ -120,5 +120,18 @@ login2.login_cookies = { wr_fp = "fp", wr_vid = "v", wr_skey = "s" }
 login2:_complete(result, 1)
 assert(settings_data.api_key == nil, "a cookie must never be reused as an API Key")
 
+-- ── 扫码提示带 2 秒超时，自动消失 ──────────────────────────────────────
+local infos = {}
+local host2 = {
+    showInfo = function(_, message, timeout)
+        infos[#infos + 1] = { message = message, timeout = timeout }
+    end,
+}
+local login3 = QRLogin:new(host2, client, settings)
+login3:_message("测试提示")
+assert(#infos == 1)
+assert(infos[1].message == "测试提示")
+assert(infos[1].timeout == 2, "扫码登录提示应在 2 秒后自动消失")
+
 print("qr_login_spec: OK")
 restore()

@@ -252,8 +252,8 @@ function WeReadSync:onCloseWidget()
     if self.auto_sync then self.auto_sync:onCloseWidget() end
 end
 
-function WeReadSync:showInfo(message)
-    UIManager:show(InfoMessage:new{ text = message })
+function WeReadSync:showInfo(message, timeout)
+    UIManager:show(InfoMessage:new{ text = message, timeout = timeout })
 end
 
 -- 显示一个带动画的忙碌进度条，用于需要等待网络的异步流程。

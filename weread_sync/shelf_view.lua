@@ -63,6 +63,7 @@ function ShelfView:init()
     self.closed = false
     self.cloud_books = nil
     self.cloud_error = nil
+    self.cloud_busy = nil
 
     local screen_w = Screen:getWidth()
     local screen_h = Screen:getHeight()
@@ -93,11 +94,13 @@ end
 function ShelfView:closeView()
     if self.closed then return end
     self.closed = true
+    self:clearCloudBusy()
     UIManager:close(self)
 end
 
 function ShelfView:onCloseWidget()
     self.closed = true
+    self:clearCloudBusy()
     UIManager:setDirty(nil, function() return "partial", self.dimen end)
 end
 
@@ -245,9 +248,12 @@ function ShelfView:showCloudShelf()
     })
     if self.cloud_loading then return end
     self.cloud_loading = true
+    -- 首次拉取云端书架耗时较长：弹一个带动画的进度条，避免用户误以为卡住。
+    self:showCloudBusy()
 
     local started, start_err = pcall(self.api.getShelfAsync, self.api, function(shelf, err)
         self.cloud_loading = false
+        self:clearCloudBusy()
         if self.closed then return end
         if not shelf then
             self.cloud_error = err
@@ -270,7 +276,25 @@ function ShelfView:showCloudShelf()
     end)
     if not started then
         self.cloud_loading = false
+        self:clearCloudBusy()
         logger.warn("weread_sync: shelf view cloud load failed to start", tostring(start_err))
+    end
+end
+
+-- 云端书架加载进度条（复用 host 的带动画进度条，失败/关闭时自动收起）。
+function ShelfView:showCloudBusy()
+    self.cloud_busy = nil
+    if self.host and type(self.host.showBusyDialog) == "function" then
+        local ok, busy = pcall(self.host.showBusyDialog, self.host,
+            _("正在获取书架"), _("正在读取微信读书书架，请稍候……"))
+        if ok then self.cloud_busy = busy end
+    end
+end
+
+function ShelfView:clearCloudBusy()
+    if self.cloud_busy then
+        pcall(self.cloud_busy.close, self.cloud_busy)
+        self.cloud_busy = nil
     end
 end
 

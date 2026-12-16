@@ -65,7 +65,8 @@ function QRLogin:new(host, client, settings)
 end
 
 function QRLogin:_message(message)
-    self.host:showInfo(message)
+    -- 扫码登录过程中的瞬时提示：2 秒后自动消失，避免长时间遮挡二维码。
+    self.host:showInfo(message, 2)
 end
 
 function QRLogin:cancel()
@@ -191,7 +192,7 @@ function QRLogin:_show_qr(generation)
     UIManager:show(dialog)
     UIManager:show(InfoMessage:new{
         text = _("请用微信扫一扫二维码，然后在手机上点击「确认登录」。"),
-        timeout = 4,
+        timeout = 2,
     })
     UIManager:scheduleIn(0.5, function()
         if generation == self.generation then self:_poll(generation, nil) end
@@ -414,7 +415,8 @@ function QRLogin:_finish(generation, api_key, reason)
         parts[#parts + 1] = _("未能自动获取 Skill API Key：") .. tostring(reason)
         parts[#parts + 1] = _("请稍后在「手动设置 Skill API Key」中粘贴。")
     end
-    self.host:showInfo(table.concat(parts, "\n"))
+    -- 登录结果总结（多行），稍长一点但仍会自动消失，不长期占用屏幕。
+    self.host:showInfo(table.concat(parts, "\n"), 3)
 end
 
 -- Exposed for the spec suite: the only place that decides what counts as a

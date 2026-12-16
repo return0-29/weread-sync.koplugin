@@ -96,9 +96,15 @@ function ShelfView:init()
         end,
     }
 
+    -- 顶部区域只创建一次并长期复用。此前每次搜索都整块重建 self[1]，
+    -- 旧的 InputText 连同它弹出的软键盘残留于 UIManager 栈顶，吞掉后续
+    -- 所有触摸事件（翻页/点书/清除都点不动，表现为「卡死」）。
+    self.tab_buttons = {}
+    local tab_bar = self:buildTabBar()
+    local search_bar = self:buildSearchBar()
     self[1] = VerticalGroup:new{
-        self:buildTabBar(),
-        self:buildSearchBar(),
+        tab_bar,
+        search_bar,
         self.menu,
     }
 
@@ -106,15 +112,29 @@ function ShelfView:init()
     self:switchTab("local")
 end
 
+-- 收起软键盘并让输入框失焦。搜索/关闭时调用，防止键盘 widget 残留在
+-- UIManager 栈顶拦截翻页、点书、清除等所有触摸事件。
+function ShelfView:dismissKeyboard()
+    if not self.search_input then return end
+    pcall(function()
+        if self.search_input:isKeyboardVisible() then
+            self.search_input:onCloseKeyboard()
+        end
+    end)
+    pcall(function() self.search_input:unfocus() end)
+end
+
 function ShelfView:closeView()
     if self.closed then return end
     self.closed = true
+    self:dismissKeyboard()
     self:clearCloudBusy()
     UIManager:close(self)
 end
 
 function ShelfView:onCloseWidget()
     self.closed = true
+    self:dismissKeyboard()
     self:clearCloudBusy()
     UIManager:setDirty(nil, function() return "partial", self.dimen end)
 end
@@ -133,9 +153,10 @@ function ShelfView:buildTabBar()
     local tab_w = math.floor(screen_w / 2)
     local group = HorizontalGroup:new{}
     local tabs = { "local", "cloud" }
+    self.tab_buttons = {}
     for _, tab in ipairs(tabs) do
         local active = self.tab == tab
-        group[#group + 1] = Button:new{
+        local button = Button:new{
             text = (active and "▸ " or "   ") .. tabLabel(tab),
             width = tab_w,
             height = tab_h,
@@ -144,6 +165,8 @@ function ShelfView:buildTabBar()
             show_parent = self,
             callback = function() self:switchTab(tab) end,
         }
+        self.tab_buttons[tab] = button
+        group[#group + 1] = button
     end
     return FrameContainer:new{
         dimen = Geom:new{ w = screen_w, h = tab_h },
@@ -154,14 +177,23 @@ function ShelfView:buildTabBar()
     }
 end
 
-function ShelfView:rebuildTopBar()
-    -- 重建顶部区域（tab 栏 + 搜索条）。简单起见，替换 self[1]。
-    local group = VerticalGroup:new{
-        self:buildTabBar(),
-        self:buildSearchBar(),
-        self.menu,
-    }
-    self[1] = group
+-- 只更新顶部区域的文字状态（tab 高亮、搜索框内容、按钮文案），绝不重建
+-- widget。软键盘与输入焦点因此不会被打断，也不会残留旧的 InputText。
+function ShelfView:refreshTopBar()
+    for tab, button in pairs(self.tab_buttons or {}) do
+        local active = self.tab == tab
+        pcall(button.setText, button, (active and "▸ " or "   ") .. tabLabel(tab))
+    end
+    local keyword = self.tab == "local" and self.local_keyword or self.cloud_keyword
+    if self.search_action_btn then
+        local has_keyword = keyword and keyword ~= ""
+        pcall(self.search_action_btn.setText, self.search_action_btn,
+            has_keyword and _("清除") or _("搜索"))
+    end
+    if self.search_input then
+        -- 同步输入框里的文字（例如切 tab、清除关键词后）。
+        pcall(self.search_input.setText, self.search_input, keyword or "")
+    end
     UIManager:setDirty(self, function() return "ui", self.dimen end)
 end
 
@@ -170,6 +202,7 @@ end
 -- ---------------------------------------------------------------------------
 function ShelfView:switchTab(tab)
     if self.closed then return end
+    self:dismissKeyboard()
     self.tab = tab
     if tab == "local" then
         self.menu.title = _("本地书架")
@@ -184,7 +217,7 @@ function ShelfView:switchTab(tab)
             self:showCloudShelf()
         end
     end
-    self:rebuildTopBar()
+    self:refreshTopBar()
 end
 
 -- ---------------------------------------------------------------------------
@@ -273,7 +306,9 @@ end
 
 -- 云端书架加载进度条（复用 host 的带动画进度条，失败/关闭时自动收起）。
 function ShelfView:showCloudBusy()
-    self.cloud_busy = nil
+    -- 先关掉可能残留的上一个进度框，避免多个模态框叠加在栈顶吞掉触摸
+    -- （表现为书架「停在第一页、翻页/点书都没反应」）。
+    self:clearCloudBusy()
     if self.host and type(self.host.showBusyDialog) == "function" then
         local ok, busy = pcall(self.host.showBusyDialog, self.host,
             _("正在获取书架"), _("正在读取微信读书书架，请稍候……"))
@@ -344,7 +379,6 @@ function ShelfView:buildSearchBar()
 
     local keyword = self.tab == "local" and self.local_keyword or self.cloud_keyword
     local placeholder = self.tab == "local" and _("搜索本地书架") or _("搜索微信读书书架")
-    local has_keyword = keyword and keyword ~= ""
 
     self.search_input = InputText:new{
         parent = self,
@@ -356,26 +390,33 @@ function ShelfView:buildSearchBar()
         padding = 0,
         face = Font:getFace("smallinfofont"),
         enter_callback = function()
+            -- 搜索前先收起软键盘，避免它残留在栈顶吞掉后续触摸。
+            self:dismissKeyboard()
             self:runSearch(self.search_input:getText())
         end,
     }
     self.search_input:unfocus()
 
     local action_btn = Button:new{
-        text = has_keyword and _("清除") or _("搜索"),
+        text = (keyword and keyword ~= "") and _("清除") or _("搜索"),
         width = btn_w,
         height = bar_h,
         bordersize = 0,
         margin = 0,
         show_parent = self,
+        -- 回调读实时状态，不捕获建栏那一刻的 has_keyword（那样搜索后按钮
+        -- 文案会永远停在「清除」，清除/取消因此失效并卡在结果页）。
         callback = function()
-            if has_keyword then
+            self:dismissKeyboard()
+            local current = self.tab == "local" and self.local_keyword or self.cloud_keyword
+            if current and current ~= "" then
                 self:clearSearch()
             else
                 self:runSearch(self.search_input:getText())
             end
         end,
     }
+    self.search_action_btn = action_btn
 
     return FrameContainer:new{
         dimen = Geom:new{ w = screen_w, h = bar_h + 2 * pad + Screen:scaleBySize(6) },
@@ -399,7 +440,7 @@ function ShelfView:clearSearch()
         self.cloud_keyword = nil
         self:showCloudShelf()
     end
-    self:rebuildTopBar()
+    self:refreshTopBar()
 end
 
 function ShelfView:runSearch(keyword)
@@ -415,7 +456,7 @@ function ShelfView:runSearch(keyword)
         self.cloud_keyword = keyword
         self:runCloudSearch(keyword)
     end
-    self:rebuildTopBar()
+    self:refreshTopBar()
 end
 
 function ShelfView:runCloudSearch(keyword)

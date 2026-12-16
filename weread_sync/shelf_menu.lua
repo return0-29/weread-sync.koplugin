@@ -157,9 +157,25 @@ local function createCard(menu, item, width, height, cover_width, cover_height)
     return card
 end
 
+-- 依据屏幕可用宽高自适应网格行列数，使不同尺寸/比例的 Kindle 都能铺满
+-- 且不裁切：以缩放后的目标卡片尺寸反推行列，再收敛到合理区间。
+-- 典型 6 英寸（约 600x800）仍得到约 3 列 x 4 行，与既有观感一致。
+function ShelfMenu:_computeGridDim()
+    local Screen = require("device").screen
+    local sw = self.width or Screen:getWidth()
+    -- 优先用实际分配给网格的高度（已扣掉 tab 栏与搜索条），更贴合可用空间。
+    local sh = self.height or Screen:getHeight()
+    local target_w = Screen:scaleBySize(175) -- 期望单格宽度
+    local target_h = Screen:scaleBySize(170) -- 期望单格高度（含书名/作者）
+    local columns = math.floor(sw / target_w)
+    local rows = math.floor(sh / target_h)
+    columns = math.max(2, math.min(5, columns))
+    rows = math.max(2, math.min(6, rows))
+    return columns, rows
+end
+
 function ShelfMenu:init()
-    self.grid_columns = 3
-    self.grid_rows = 4
+    self.grid_columns, self.grid_rows = self:_computeGridDim()
     self.grid_page_size = self.grid_columns * self.grid_rows
     self.items_per_page = self.grid_page_size
     self.items_per_page_default = self.grid_page_size

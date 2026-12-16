@@ -240,6 +240,10 @@ end
 -- weread_sync/subprocess) so a large reader page cannot deadlock the pipe.
 function Client:requestAsync(url, options, callback)
     local Subprocess = require("weread_sync/subprocess")
+    -- The worker watchdog must outlive the socket timeout. Long-poll calls
+    -- (QR login) use a much larger timeout and need a matching worker budget.
+    local request_timeout = tonumber(options and options.timeout) or self.timeout
+    local worker_seconds = math.max(20, request_timeout + 10)
     return Subprocess.run(function()
         local result, status, response_headers, request_error, resolved
         if options and options.follow_redirects then
@@ -270,7 +274,7 @@ function Client:requestAsync(url, options, callback)
         else
             callback(packet.body, nil, packet.code, packet.headers, packet.final_url, packet.cookies)
         end
-    end)
+    end, worker_seconds)
 end
 
 return Client

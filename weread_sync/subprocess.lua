@@ -24,7 +24,7 @@
 local Subprocess = {}
 
 local POLL_INTERVAL = 0.15
-local MAX_POLLS = 200 -- ~30 s of polling before a stuck worker is killed.
+local DEFAULT_MAX_SECONDS = 30 -- watchdog: kill a stuck worker after this long.
 local INLINE_LIMIT = 60 * 1024 -- payloads below this may skip the temp file.
 
 local function temp_dir()
@@ -45,9 +45,16 @@ local function temp_dir()
     return "/tmp"
 end
 
-function Subprocess.run(task, on_done)
+function Subprocess.run(task, on_done, max_seconds)
     assert(type(task) == "function", "task is required")
     assert(type(on_done) == "function", "on_done is required")
+
+    -- Watchdog budget. Long-poll requests (e.g. the QR login getLoginInfo call
+    -- that the official page keeps open for up to 60 s) pass a larger budget;
+    -- everything else keeps the 30 s default.
+    local limit_seconds = tonumber(max_seconds) or DEFAULT_MAX_SECONDS
+    if limit_seconds < DEFAULT_MAX_SECONDS then limit_seconds = DEFAULT_MAX_SECONDS end
+    local poll_limit = math.ceil(limit_seconds / POLL_INTERVAL)
 
     local FFIUtil = require("ffi/util")
     local UIManager = require("ui/uimanager")
@@ -128,7 +135,7 @@ function Subprocess.run(task, on_done)
     local function poll()
         if finished then return end
         polls = polls + 1
-        if polls > MAX_POLLS then
+        if polls > poll_limit then
             -- Watchdog: the worker never finished. Kill it so the UI is never
             -- stuck on a hung request, drain the pipe and surface an error.
             if FFIUtil.terminateSubProcess then

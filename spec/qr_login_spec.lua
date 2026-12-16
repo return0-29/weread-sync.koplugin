@@ -28,6 +28,7 @@ stub("ui/uimanager", function()
     }
 end)
 stub("ui/widget/qrmessage", function() return { new = function(_, opts) return opts end } end)
+stub("ui/widget/infomessage", function() return { new = function(_, opts) return opts end } end)
 stub("ui/widget/inputdialog", function()
     return { new = function(_, opts) return setmetatable(opts, { __index = {
         getInputText = function() return "" end,

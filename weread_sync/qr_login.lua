@@ -3,6 +3,7 @@
 -- then exchanges that session for the official Skills API Key (wrk-...).
 local QRMessage = require("ui/widget/qrmessage")
 local InputDialog = require("ui/widget/inputdialog")
+local InfoMessage = require("ui/widget/infomessage")
 local UIManager = require("ui/uimanager")
 local Device = require("device")
 local _ = require("gettext")
@@ -173,6 +174,7 @@ function QRLogin:_show_qr(generation)
     local size = math.floor(math.min(Device.screen:getWidth(), Device.screen:getHeight()) * 0.72)
     local dialog
     dialog = QRMessage:new{
+        title = _("微信读书扫码登录"),
         text = BASE .. "/web/confirm?uid=" .. Protocol.urlencode(self.uid),
         width = size,
         height = size,
@@ -187,6 +189,10 @@ function QRLogin:_show_qr(generation)
     }
     self.qr_dialog = dialog
     UIManager:show(dialog)
+    UIManager:show(InfoMessage:new{
+        text = _("请用微信扫一扫二维码，然后在手机上点击「确认登录」。"),
+        timeout = 4,
+    })
     UIManager:scheduleIn(0.5, function()
         if generation == self.generation then self:_poll(generation, nil) end
     end)
@@ -209,11 +215,16 @@ function QRLogin:_poll(generation, otp)
     self.busy = true
     local url = LOGIN_INFO .. "?uid=" .. Protocol.urlencode(self.uid) .. "&otp="
         .. Protocol.urlencode(otp or "")
+    -- getLoginInfo is a long-poll endpoint: the official login page keeps the
+    -- request open for up to 60 s and the server answers the moment the user
+    -- confirms the scan. Polling it with a short timeout misses the result (or
+    -- forces the user to re-scan), which surfaces as "nothing happens after
+    -- scanning". Match the official behaviour with a long timeout.
     self:_request_json(url, {
         method = "GET",
         referer = SKILLS_PAGE,
         accept = "application/json, text/plain, */*",
-        timeout = 8,
+        timeout = 55,
     }, generation, function(data, err)
         self.busy = false
         if generation ~= self.generation then return end

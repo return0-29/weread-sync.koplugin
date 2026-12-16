@@ -57,6 +57,30 @@ function Identity.fromFile(path)
     return quick
 end
 
+-- Async variant of fromFile: runs the full-file SHA-256 in a subprocess so a
+-- large book never freezes the UI thread during binding. callback(identity, err).
+function Identity.fromFileAsync(path, callback)
+    assert(type(callback) == "function", "callback is required")
+    local Subprocess = require("weread_sync/subprocess")
+    return Subprocess.run(function()
+        local identity, identity_err = Identity.fromFile(path)
+        if identity then
+            return { ok = true, data = identity }
+        end
+        return { ok = true, error = identity_err or "identity_failed" }
+    end, function(packet, err)
+        if not packet then
+            callback(nil, err or "identity_worker_failed")
+        elseif not packet.ok then
+            callback(nil, packet.error or "identity_worker_failed")
+        elseif packet.error then
+            callback(nil, packet.error)
+        else
+            callback(packet.data, nil)
+        end
+    end)
+end
+
 function Identity.matches(expected, actual)
     if type(expected) ~= "table" or type(actual) ~= "table"
         or tonumber(expected.size) ~= tonumber(actual.size) then

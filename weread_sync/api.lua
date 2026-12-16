@@ -284,45 +284,22 @@ end
 
 -- Run Gateway calls outside the UI thread. The parent receives only the
 -- decoded response packet; API keys never enter logs or callback messages.
+-- The response travels through a temporary file (see weread_sync/subprocess)
+-- so a large shelf/chapter response cannot deadlock the pipe.
 function API:requestAsync(api_name, params, callback)
-    local FFIUtil = require("ffi/util")
-    local UIManager = require("ui/uimanager")
-    local pid, read_fd = FFIUtil.runInSubProcess(function(_, write_fd)
-        local ok, result, err = pcall(function()
-            local data, request_err = self:request(api_name, params)
-            return { data = data, error = request_err }
-        end)
-        local packet
-        if ok then
-            packet = { ok = true, data = result.data, error = result.error }
-        else
-            packet = { ok = false, error = tostring(result) }
-        end
-        FFIUtil.writeToFD(write_fd, encode(packet), true)
-    end, true)
-    if not pid then
-        callback(nil, "Unable to start Gateway worker: " .. tostring(read_fd))
-        return nil
-    end
-    UIManager:preventStandby()
-    local function poll()
-        if not FFIUtil.isSubProcessDone(pid) then
-            UIManager:scheduleIn(0.15, poll)
-            return
-        end
-        UIManager:allowStandby()
-        local raw = FFIUtil.readAllFromFD(read_fd)
-        local ok, packet = pcall(decode, raw or "")
-        if not ok or type(packet) ~= "table" then
-            callback(nil, "Invalid Gateway worker response")
+    local Subprocess = require("weread_sync/subprocess")
+    return Subprocess.run(function()
+        local data, request_err = self:request(api_name, params)
+        return { ok = true, data = data, error = request_err }
+    end, function(packet, err)
+        if not packet then
+            callback(nil, err or "Gateway worker failed")
         elseif not packet.ok then
             callback(nil, packet.error or "Gateway worker failed")
         else
             callback(packet.data, packet.error)
         end
-    end
-    UIManager:scheduleIn(0.15, poll)
-    return pid
+    end)
 end
 
 function API:getBookInfoAsync(book_id, callback)

@@ -236,62 +236,41 @@ function Client:requestFollow(url, options, max_redirects)
 end
 
 -- Execute HTTP in a forked worker; callbacks always return on the UI thread.
+-- The response body travels back through a temporary file (see
+-- weread_sync/subprocess) so a large reader page cannot deadlock the pipe.
 function Client:requestAsync(url, options, callback)
-    local FFIUtil = require("ffi/util")
-    local UIManager = require("ui/uimanager")
-    local pid, read_fd = FFIUtil.runInSubProcess(function(_, write_fd)
-        local ok, body, code, headers, err, final_url = pcall(function()
-            local result, status, response_headers, request_error, resolved
-            if options and options.follow_redirects then
-                result, status, response_headers, request_error, resolved =
-                    self:requestFollow(url, options, options.max_redirects)
-            else
-                result, status, response_headers, request_error =
-                    self:request(url, options)
-            end
-            return result, status, response_headers, request_error, resolved
-        end)
-        local jar = options and options.cookie_jar or self.settings:getWebCookies()
-        local packet
-        if ok then
-            packet = {
-                ok = true, body = body, code = code, headers = headers,
-                error = err, final_url = final_url, cookies = jar,
-            }
+    local Subprocess = require("weread_sync/subprocess")
+    return Subprocess.run(function()
+        local result, status, response_headers, request_error, resolved
+        if options and options.follow_redirects then
+            result, status, response_headers, request_error, resolved =
+                self:requestFollow(url, options, options.max_redirects)
         else
-            packet = { ok = false, error = tostring(body) }
+            result, status, response_headers, request_error =
+                self:request(url, options)
         end
-        FFIUtil.writeToFD(write_fd, encode(packet), true)
-    end, true)
-    if not pid then
-        callback(nil, "Unable to start background network request: " .. tostring(read_fd))
-        return nil
-    end
-    UIManager:preventStandby()
-    local function poll()
-        if not FFIUtil.isSubProcessDone(pid) then
-            UIManager:scheduleIn(0.15, poll)
+        local jar = options and options.cookie_jar or self.settings:getWebCookies()
+        return {
+            ok = true, body = result, code = status, headers = response_headers,
+            error = request_error, final_url = resolved, cookies = jar,
+        }
+    end, function(packet, err)
+        if not packet then
+            callback(nil, err or "Background request failed")
             return
         end
-        UIManager:allowStandby()
-        local raw = FFIUtil.readAllFromFD(read_fd)
-        local ok, packet = pcall(decode, raw or "")
-        if ok and type(packet) == "table" and type(packet.cookies) == "table"
+        if type(packet.cookies) == "table"
             and (not options or options.persist_cookies ~= false) then
             self.settings:setWebCookies(packet.cookies)
         end
-        if not ok or type(packet) ~= "table" then
-            callback(nil, "Invalid background worker response")
-        elseif not packet.ok then
+        if not packet.ok then
             callback(nil, packet.error or "Background request failed")
         elseif not packet.body then
             callback(nil, packet.error or ("HTTP " .. tostring(packet.code)))
         else
             callback(packet.body, nil, packet.code, packet.headers, packet.final_url, packet.cookies)
         end
-    end
-    UIManager:scheduleIn(0.15, poll)
-    return pid
+    end)
 end
 
 return Client

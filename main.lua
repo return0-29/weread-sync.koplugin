@@ -256,6 +256,47 @@ function WeReadSync:showInfo(message)
     UIManager:show(InfoMessage:new{ text = message })
 end
 
+-- 显示一个带动画的忙碌进度条，用于需要等待网络的异步流程。
+-- 返回 { close = function }，流程结束时务必调用 close()。
+function WeReadSync:showBusyDialog(title, subtitle)
+    local dialog
+    local closed = false
+    dialog = ProgressbarDialog:new{
+        title = title or _("正在处理……"),
+        subtitle = subtitle or _("请稍候"),
+        progress_max = 100,
+        refresh_time_seconds = 0.4,
+    }
+    local original_on_close = dialog.onCloseWidget
+    dialog.onCloseWidget = function(widget)
+        closed = true
+        if original_on_close then original_on_close(widget) end
+    end
+    dialog:show()
+    local value, direction = 8, 1
+    local function animate()
+        if closed or not dialog then return end
+        value = value + direction * 15
+        if value >= 90 then
+            value = 90
+            direction = -1
+        elseif value <= 8 then
+            value = 8
+            direction = 1
+        end
+        pcall(dialog.reportProgress, dialog, value)
+        UIManager:scheduleIn(0.2, animate)
+    end
+    animate()
+    return {
+        close = function()
+            if closed then return end
+            closed = true
+            pcall(UIManager.close, UIManager, dialog)
+        end,
+    }
+end
+
 -- Unified authorization entry point: one QR scan authenticates the Web Reader
 -- session and obtains the official Skills API Key. Fallback for manual pasting
 -- remains available via configureApiKey.
@@ -454,8 +495,9 @@ function WeReadSync:showBookDetails(book)
         end
         return
     end
-    self:showInfo(_("正在读取官方书籍简介……"))
+    local busy = self:showBusyDialog(_("正在读取书籍详情"), _("正在读取官方书籍简介……"))
     self.api:getBookInfoAsync(book_id, function(info, err)
+        busy.close()
         local ok, callback_err = pcall(function()
             if not info then
                 self:showInfo(_("读取书籍简介失败：") .. tostring(err))
@@ -485,37 +527,49 @@ function WeReadSync:bindShelfBookToCurrentDocument(book, record)
     end
     local path = position.file_path
     local generation = self.sync_generation or 0
-    self:showInfo(_("正在计算本地书籍指纹并保存关联……"))
-    local identity_ok, identity, identity_err = pcall(Identity.fromFile, path)
-    if not identity_ok or not identity then
-        self:showInfo(_("无法读取本地书籍：") .. tostring(identity_ok and identity_err or identity))
-        return
-    end
-    if generation ~= (self.sync_generation or 0) or not self.ui or not self.ui.document
-        or self.ui.document.file ~= path then
-        self:showInfo(_("当前书籍已切换，已取消关联。"))
-        return
-    end
+    local busy = self:showBusyDialog(_("正在关联"), _("正在计算本地书籍指纹……"))
+    local started, start_err = pcall(Identity.fromFileAsync, path, function(identity, identity_err)
+        busy.close()
+        local ok, cb_err = pcall(function()
+            if not identity then
+                self:showInfo(_("无法读取本地书籍：") .. tostring(identity_err))
+                return
+            end
+            if generation ~= (self.sync_generation or 0) or not self.ui or not self.ui.document
+                or self.ui.document.file ~= path then
+                self:showInfo(_("当前书籍已切换，已取消关联。"))
+                return
+            end
 
-    local title = tostring(record.title or record.bookName or book.title or book.book_id)
-    local author = tostring(record.author or book.author or "")
-    local saved, save_err = pcall(self.settings.bindBook, self.settings, path, {
-        book_id = tostring(book.book_id),
-        title = title,
-        author = author,
-        cover = Protocol.normalize_cover_url(record.cover or book.cover),
-        file_size = identity.size,
-        file_sha256 = identity.sha256,
-        file_quick_sha256 = identity.quick_sha256,
-        file_mtime = identity.mtime,
-    })
-    if not saved then
-        logger.err("WeReadSync: unable to save bookshelf binding", tostring(save_err))
-        self:showInfo(_("保存书籍关联失败：") .. tostring(save_err))
-        return
+            local title = tostring(record.title or record.bookName or book.title or book.book_id)
+            local author = tostring(record.author or book.author or "")
+            local saved, save_err = pcall(self.settings.bindBook, self.settings, path, {
+                book_id = tostring(book.book_id),
+                title = title,
+                author = author,
+                cover = Protocol.normalize_cover_url(record.cover or book.cover),
+                file_size = identity.size,
+                file_sha256 = identity.sha256,
+                file_quick_sha256 = identity.quick_sha256,
+                file_mtime = identity.mtime,
+            })
+            if not saved then
+                logger.err("WeReadSync: unable to save bookshelf binding", tostring(save_err))
+                self:showInfo(_("保存书籍关联失败：") .. tostring(save_err))
+                return
+            end
+            self:showInfo(string.format(_("已关联当前本地书籍。\n书名：%s\n作者：%s"),
+                title, author ~= "" and author or _("未知")))
+        end)
+        if not ok then
+            logger.err("WeReadSync: unable to finish binding", tostring(cb_err))
+            self:showInfo(_("保存书籍关联失败：") .. tostring(cb_err))
+        end
+    end)
+    if not started then
+        busy.close()
+        self:showInfo(_("无法开始计算指纹：") .. tostring(start_err))
     end
-    self:showInfo(string.format(_("已关联当前本地书籍。\n书名：%s\n作者：%s"),
-        title, author ~= "" and author or _("未知")))
 end
 
 -- 绑定本地文件到云端书（用于本地书架里的未关联书，不要求该书正在打开）。
@@ -529,31 +583,43 @@ function WeReadSync:bindLocalFileToCloudBook(file_path, cloud_book)
         self:showInfo(_("云端书籍缺少 bookId，无法关联。"))
         return
     end
-    self:showInfo(_("正在计算本地书籍指纹并保存关联……"))
-    local identity_ok, identity = pcall(Identity.fromFile, file_path)
-    if not identity_ok or not identity then
-        self:showInfo(_("无法读取本地书籍：") .. tostring(identity_ok and identity or identity))
-        return
+    local busy = self:showBusyDialog(_("正在关联"), _("正在计算本地书籍指纹……"))
+    local started, start_err = pcall(Identity.fromFileAsync, file_path, function(identity, identity_err)
+        busy.close()
+        local ok, cb_err = pcall(function()
+            if not identity then
+                self:showInfo(_("无法读取本地书籍：") .. tostring(identity_err))
+                return
+            end
+            local title = tostring(cloud_book.title or book_id)
+            local author = tostring(cloud_book.author or "")
+            local saved, save_err = pcall(self.settings.bindBook, self.settings, file_path, {
+                book_id = book_id,
+                title = title,
+                author = author,
+                cover = Protocol.normalize_cover_url(cloud_book.cover),
+                file_size = identity.size,
+                file_sha256 = identity.sha256,
+                file_quick_sha256 = identity.quick_sha256,
+                file_mtime = identity.mtime,
+            })
+            if not saved then
+                logger.err("WeReadSync: unable to save local binding", tostring(save_err))
+                self:showInfo(_("保存书籍关联失败：") .. tostring(save_err))
+                return
+            end
+            self:showInfo(string.format(_("已关联本地书籍。\n书名：%s\n作者：%s"),
+                title, author ~= "" and author or _("未知")))
+        end)
+        if not ok then
+            logger.err("WeReadSync: unable to finish local binding", tostring(cb_err))
+            self:showInfo(_("保存书籍关联失败：") .. tostring(cb_err))
+        end
+    end)
+    if not started then
+        busy.close()
+        self:showInfo(_("无法开始计算指纹：") .. tostring(start_err))
     end
-    local title = tostring(cloud_book.title or book_id)
-    local author = tostring(cloud_book.author or "")
-    local saved, save_err = pcall(self.settings.bindBook, self.settings, file_path, {
-        book_id = book_id,
-        title = title,
-        author = author,
-        cover = Protocol.normalize_cover_url(cloud_book.cover),
-        file_size = identity.size,
-        file_sha256 = identity.sha256,
-        file_quick_sha256 = identity.quick_sha256,
-        file_mtime = identity.mtime,
-    })
-    if not saved then
-        logger.err("WeReadSync: unable to save local binding", tostring(save_err))
-        self:showInfo(_("保存书籍关联失败：") .. tostring(save_err))
-        return
-    end
-    self:showInfo(string.format(_("已关联本地书籍。\n书名：%s\n作者：%s"),
-        title, author ~= "" and author or _("未知")))
 end
 
 -- 已关联本地书的操作菜单（查看云端进度 / 解除关联）。
@@ -601,9 +667,10 @@ function WeReadSync:promptBindLocalBook(local_book)
         return
     end
     local local_title = tostring(local_book.title or "")
-    self:showInfo(_("正在读取微信读书书架以匹配……"))
+    local busy = self:showBusyDialog(_("正在匹配书架"), _("正在读取微信读书书架……"))
 
     local started, start_err = pcall(self.api.getShelfAsync, self.api, function(shelf, err)
+        busy.close()
         local ok, cb_err = pcall(function()
             if not shelf then
                 self:showInfo(_("读取微信读书书架失败：") .. tostring(err))
@@ -626,6 +693,7 @@ function WeReadSync:promptBindLocalBook(local_book)
         end
     end)
     if not started then
+        busy.close()
         self:showInfo(_("无法开始读取书架：") .. tostring(start_err))
     end
 end
@@ -710,9 +778,11 @@ function WeReadSync:showCloudProgressForBook(book, title)
         self:showInfo(_("该书目缺少 bookId。"))
         return
     end
-    self:showInfo(_("正在读取《") .. tostring(title or book.title or book_id) .. _("》的云端进度……"))
+    local busy = self:showBusyDialog(_("正在读取云端进度"),
+        string.format(_("正在读取《%s》……"), tostring(title or book.title or book_id)))
     local started, start_err = pcall(self.reader_context.fetchCloud,
         self.reader_context, book_id, function(context, err)
+            busy.close()
             local ok, callback_err = pcall(function()
                 if not context then
                     self:showInfo(_("读取云端进度失败：") .. tostring(err))
@@ -736,6 +806,7 @@ function WeReadSync:showCloudProgressForBook(book, title)
             end
         end)
     if not started then
+        busy.close()
         logger.err("WeReadSync: cloud progress request failed to start", tostring(start_err))
         self:showInfo(_("无法开始读取云端进度：") .. tostring(start_err))
     end
@@ -870,7 +941,9 @@ function WeReadSync:showSyncChoiceDialog(snapshot, on_resolved)
             end
         end
     end
+    local resolve_progress
     local function on_result(result, err)
+        if resolve_progress then resolve_progress.close(); resolve_progress = nil end
         if callback_called then return end
         callback_called = true
         local ok, display_err = pcall(function()
@@ -903,6 +976,9 @@ function WeReadSync:showSyncChoiceDialog(snapshot, on_resolved)
         if not ui or not ui.document or ui.document.file ~= snapshot.file_path then
             on_result(nil, "document_changed")
             return
+        end
+        if choice == "use_local" then
+            resolve_progress = self:showBusyDialog(_("正在上传本地进度"), _("正在同步到微信读书……"))
         end
         local ok, started = pcall(self.sync_manager.resolve,
             self.sync_manager, ui, snapshot, choice, on_result)
@@ -994,8 +1070,12 @@ function WeReadSync:syncCurrentBook(options)
     -- A checkpoint choice resumes the explicit manual sync. Reattach automatic
     -- page tracking without scheduling a duplicate initial cloud inspection.
     resumeAutoSyncAfterCheckpoint()
-    if not automatic then self:showInfo(_("正在检查当前书籍绑定和云端进度……")) end
-    self.sync_manager:inspect(self.ui, function(snapshot, err)
+    local busy
+    if not automatic then
+        busy = self:showBusyDialog(_("正在同步当前书籍"), _("正在检查绑定与云端进度……"))
+    end
+    local function inspect_done(snapshot, err)
+        if busy then busy.close(); busy = nil end
         -- Ignore replies belonging to a document that has since closed or changed.
         if request_generation ~= (self.sync_generation or 0)
             or not self.ui or not self.ui.document
@@ -1033,7 +1113,13 @@ function WeReadSync:syncCurrentBook(options)
         end
         -- Automatic mode still requires an explicit choice whenever progress differs.
         self:showSyncChoiceDialog(snapshot, resumeAutoSyncAfterCheckpoint)
-    end)
+    end
+    local ok, inspect_err = pcall(self.sync_manager.inspect, self.sync_manager, self.ui, inspect_done)
+    if not ok then
+        if busy then busy.close(); busy = nil end
+        if not automatic then self:showInfo(_("同步检查失败：") .. tostring(inspect_err)) end
+        resumeAutoSyncAfterCheckpoint()
+    end
 end
 
 function WeReadSync:showWebSessionStatus()

@@ -189,6 +189,7 @@ function WeReadSync:configureApiKey()
     local dialog
     dialog = InputDialog:new{
         title = _("手动设置 Skill API Key"),
+        description = _("推荐优先使用「扫码连接微信读书」自动获取 Key。仅当扫码流程不可用时，才需要在此手动粘贴。"),
         input = self.settings:get("api_key", ""),
         input_hint = _("粘贴从微信读书 Skill 获取的 wrk- 开头的 API Key"),
         text_type = "password",

@@ -31,6 +31,8 @@ local Identity = require("weread_sync/identity")
 local AutoSync = require("weread_sync/auto_sync")
 local Checkpoint = require("weread_sync/checkpoint")
 local ShelfBooks = require("weread_sync/shelf_books")
+local ShelfView = require("weread_sync/shelf_view")
+local LocalShelf = require("weread_sync/local_shelf")
 local SimpleUI = require("weread_sync/simpleui_bridge")
 
 local WeReadSync = WidgetContainer:extend{
@@ -87,6 +89,7 @@ function WeReadSync:onReaderReady()
         self.sync_generation = self.sync_generation + 1
         self.active_document_path = file_path
         self.last_position_snapshot = nil
+        self:maybePromptBinding()
     end
     self.auto_sync:setEnabled(self.settings:get("auto_sync", false) == true)
 
@@ -115,6 +118,85 @@ function WeReadSync:onReaderReady()
     end
     self:startAutoSyncForCurrentBook()
 end
+
+-- 打开本地书时，若该书未关联且微信读书书架里有同名书，则温和提示一次。
+-- 每本书只提示一次；用户可选择「不再提示」全局关闭。
+function WeReadSync:maybePromptBinding()
+    if self.settings:get("api_key", "") == "" then return end
+    if self.settings:get("disable_bind_prompt", false) == true then return end
+    if not self.ui or not self.ui.document then return end
+    local file_path = self.ui.document.file
+    if type(file_path) ~= "string" or file_path == "" then return end
+    if self.settings:getBookBinding(file_path) then return end
+
+    local prompted = self.settings:get("bind_prompted_files", {})
+    if type(prompted) == "table" and prompted[file_path] then return end
+    self.settings:update("bind_prompted_files", function(t)
+        t[file_path] = os.time()
+    end)
+
+    local title = file_path:gsub(".*/", ""):gsub("%.[^%.]*$", "")
+    if title == "" then return end
+
+    local ok, start_err = pcall(self.api.getShelfAsync, self.api, function(shelf, err)
+        local cb_ok, cb_err = pcall(function()
+            if not shelf then return end
+            local all_books = shelf.books or {}
+            local matches = {}
+            local lt = title:lower()
+            for _, book in ipairs(all_books) do
+                local bt = tostring(book.title or ""):lower()
+                if lt ~= "" and bt ~= ""
+                    and (bt == lt or bt:find(lt, 1, true) or lt:find(bt, 1, true)) then
+                    matches[#matches + 1] = book
+                end
+            end
+            if #matches > 0 then
+                self:showBindPromptDialog(file_path, title, matches, all_books)
+            end
+        end)
+        if not cb_ok then
+            logger.warn("WeReadSync: bind prompt check failed", tostring(cb_err))
+        end
+    end)
+    if not ok then
+        logger.warn("WeReadSync: bind prompt shelf request failed", tostring(start_err))
+    end
+end
+
+-- 关联提示弹窗。
+function WeReadSync:showBindPromptDialog(file_path, title, matches, all_books)
+    local dialog
+    dialog = ButtonDialog:new{
+        title = string.format(
+            _("检测到微信读书书架中有与《%s》匹配的书籍。\n是否关联以同步进度？"),
+            title
+        ),
+        buttons = {
+            {{
+                text = _("关联"),
+                callback = function()
+                    UIManager:close(dialog)
+                    self:showBindPicker({ file_path = file_path, title = title },
+                        matches, all_books)
+                end,
+            }},
+            {{
+                text = _("忽略"),
+                callback = function() UIManager:close(dialog) end,
+            }},
+            {{
+                text = _("不再提示"),
+                callback = function()
+                    UIManager:close(dialog)
+                    self.settings:set("disable_bind_prompt", true)
+                end,
+            }},
+        },
+    }
+    UIManager:show(dialog)
+end
+
 function WeReadSync:onPageUpdate(page)
     local position = Position.fromUI(self.ui)
     if position then self.last_position_snapshot = position end
@@ -232,147 +314,13 @@ function WeReadSync:showBookShelf()
         self:showInfo(_("请先「扫码连接微信读书」获取 Skill API Key。"))
         return
     end
-
-    local request_active = true
-    local progress_dialog
-    local progress_value = 8
-    local progress_direction = 1
-    local function closeProgress()
-        if not request_active then return end
-        request_active = false
-        if progress_dialog then pcall(progress_dialog.close, progress_dialog) end
+    local ok, view = pcall(ShelfView.new, ShelfView, { host = self })
+    if not ok or not view then
+        logger.err("WeReadSync: unable to open shelf view", tostring(view))
+        self:showInfo(_("无法打开书架：") .. tostring(view))
+        return
     end
-    local function animateProgress()
-        if not request_active or not progress_dialog then return end
-        progress_value = progress_value + progress_direction * 14
-        if progress_value >= 92 then
-            progress_value = 92
-            progress_direction = -1
-        elseif progress_value <= 8 then
-            progress_value = 8
-            progress_direction = 1
-        end
-        pcall(progress_dialog.reportProgress, progress_dialog, progress_value)
-        UIManager:scheduleIn(1.2, animateProgress)
-    end
-
-    progress_dialog = ProgressbarDialog:new{
-        title = _("正在获取微信读书书架……"),
-        subtitle = _("正在等待网络响应，请稍候。"),
-        progress_max = 100,
-        refresh_time_seconds = 1.5,
-    }
-    local original_on_close = progress_dialog.onCloseWidget
-    progress_dialog.onCloseWidget = function(widget)
-        request_active = false
-        if original_on_close then original_on_close(widget) end
-    end
-    progress_dialog:show()
-    animateProgress()
-
-    local function onShelf(shelf, shelf_err)
-        if not request_active then return end
-        closeProgress()
-        local ok, setup_err = pcall(function()
-            if not shelf then
-                self:showInfo(_("读取微信读书书架失败：") .. tostring(shelf_err))
-                return
-            end
-            local books = ShelfBooks.prepare(shelf.books or {})
-            if #books == 0 then
-                self:showInfo(_("微信读书书架没有可显示的电子书。"))
-                return
-            end
-
-            local picker
-            local download_running, download_pending = false, false
-            local requestPageCovers
-            picker = ShelfMenu:new{
-                title = string.format(_("微信读书书架 · %d 本"), #books),
-                subtitle = _("轻触封面查看简介和书籍操作"),
-                item_table = books,
-                close_callback = function() picker.closed = true end,
-                onMenuSelect = function(menu, book)
-                    picker.closed = true
-                    UIManager:close(menu)
-                    local detail_ok, detail_err = pcall(self.showBookDetails, self, book)
-                    if not detail_ok then
-                        logger.err("WeReadSync: unable to open shelf book", tostring(detail_err))
-                        self:showInfo(_("无法打开书籍详情：") .. tostring(detail_err))
-                    end
-                end,
-            }
-
-            local books_by_id = {}
-            for _, book in ipairs(books) do
-                books_by_id[tostring(book.book_id)] = book
-            end
-
-            requestPageCovers = function()
-                if picker.closed then return end
-                if download_running then
-                    download_pending = true
-                    return
-                end
-                local page_size = picker.grid_page_size or picker.perpage or 12
-                local first = ((picker.page or 1) - 1) * page_size + 1
-                local last = math.min(#books, first + page_size - 1)
-                local records = ShelfBooks.missingCoverRecords(books, first, last)
-                if #records == 0 then return end
-
-                download_running = true
-                local started, start_err = pcall(CoverCache.downloadAsync,
-                    CoverCache, records, function(paths)
-                        download_running = false
-                        local update_ok, update_err = pcall(function()
-                            for _, record in ipairs(records) do
-                                local book_id = tostring(record.book_id)
-                                local book = books_by_id[book_id]
-                                if book then
-                                    book.cover_loaded = true
-                                    book.cover_path = paths and paths[book_id] or book.cover_path
-                                end
-                            end
-                            if not picker.closed then picker:updateItems() end
-                        end)
-                        if not update_ok then
-                            logger.warn("WeReadSync: shelf cover refresh failed", tostring(update_err))
-                        end
-                        if download_pending and not picker.closed then
-                            download_pending = false
-                            local next_ok, next_err = pcall(requestPageCovers)
-                            if not next_ok then
-                                logger.warn("WeReadSync: next shelf cover request failed", tostring(next_err))
-                            end
-                        end
-                    end)
-                if not started then
-                    download_running = false
-                    download_pending = false
-                    logger.warn("WeReadSync: shelf cover download failed to start", tostring(start_err))
-                end
-            end
-
-            local original_on_goto_page = picker.onGotoPage
-            picker.onGotoPage = function(menu, page)
-                local result = original_on_goto_page(menu, page)
-                requestPageCovers()
-                return result
-            end
-            UIManager:show(picker)
-            requestPageCovers()
-        end)
-        if not ok then
-            logger.err("WeReadSync: shelf setup failed", tostring(setup_err))
-            self:showInfo(_("无法打开微信读书书架：") .. tostring(setup_err))
-        end
-    end
-
-    local ok, request_err = pcall(self.api.getShelfAsync, self.api, onShelf)
-    if not ok then
-        closeProgress()
-        self:showInfo(_("读取微信读书书架失败：") .. tostring(request_err))
-    end
+    UIManager:show(view)
 end
 function WeReadSync:showBookDetails(book)
     local book_id = tostring(book.book_id or "")
@@ -568,6 +516,192 @@ function WeReadSync:bindShelfBookToCurrentDocument(book, record)
     end
     self:showInfo(string.format(_("已关联当前本地书籍。\n书名：%s\n作者：%s"),
         title, author ~= "" and author or _("未知")))
+end
+
+-- 绑定本地文件到云端书（用于本地书架里的未关联书，不要求该书正在打开）。
+function WeReadSync:bindLocalFileToCloudBook(file_path, cloud_book)
+    if type(file_path) ~= "string" or file_path == "" then
+        self:showInfo(_("无法确定要关联的本地书籍。"))
+        return
+    end
+    local book_id = tostring(cloud_book and cloud_book.book_id or "")
+    if book_id == "" then
+        self:showInfo(_("云端书籍缺少 bookId，无法关联。"))
+        return
+    end
+    self:showInfo(_("正在计算本地书籍指纹并保存关联……"))
+    local identity_ok, identity = pcall(Identity.fromFile, file_path)
+    if not identity_ok or not identity then
+        self:showInfo(_("无法读取本地书籍：") .. tostring(identity_ok and identity or identity))
+        return
+    end
+    local title = tostring(cloud_book.title or book_id)
+    local author = tostring(cloud_book.author or "")
+    local saved, save_err = pcall(self.settings.bindBook, self.settings, file_path, {
+        book_id = book_id,
+        title = title,
+        author = author,
+        cover = Protocol.normalize_cover_url(cloud_book.cover),
+        file_size = identity.size,
+        file_sha256 = identity.sha256,
+        file_quick_sha256 = identity.quick_sha256,
+        file_mtime = identity.mtime,
+    })
+    if not saved then
+        logger.err("WeReadSync: unable to save local binding", tostring(save_err))
+        self:showInfo(_("保存书籍关联失败：") .. tostring(save_err))
+        return
+    end
+    self:showInfo(string.format(_("已关联本地书籍。\n书名：%s\n作者：%s"),
+        title, author ~= "" and author or _("未知")))
+end
+
+-- 已关联本地书的操作菜单（查看云端进度 / 解除关联）。
+function WeReadSync:showLocalBookMenu(local_book)
+    local binding = local_book and local_book.binding
+    if type(binding) ~= "table" or tostring(binding.book_id or "") == "" then
+        self:showInfo(_("该本地书籍尚未关联。"))
+        return
+    end
+    local book_id = tostring(binding.book_id)
+    local title = tostring(binding.title or local_book.title or book_id)
+    local dialog
+    dialog = ButtonDialog:new{
+        title = title,
+        buttons = {
+            {{
+                text = _("查看云端进度"),
+                callback = function()
+                    UIManager:close(dialog)
+                    self:showCloudProgressForBook({ book_id = book_id, title = title }, title)
+                end,
+            }},
+            {{
+                text = _("解除关联"),
+                callback = function()
+                    UIManager:close(dialog)
+                    self.settings:unbindBook(local_book.file_path)
+                    self:showInfo(_("已解除该本地书籍的关联。"))
+                end,
+            }},
+            {{
+                text = _("关闭"),
+                callback = function() UIManager:close(dialog) end,
+            }},
+        },
+    }
+    UIManager:show(dialog)
+end
+
+-- 未关联本地书：拉取云端书架，按书名匹配，弹出关联选择。
+function WeReadSync:promptBindLocalBook(local_book)
+    local file_path = local_book and local_book.file_path
+    if type(file_path) ~= "string" or file_path == "" then
+        self:showInfo(_("无法确定要关联的本地书籍。"))
+        return
+    end
+    local local_title = tostring(local_book.title or "")
+    self:showInfo(_("正在读取微信读书书架以匹配……"))
+
+    local started, start_err = pcall(self.api.getShelfAsync, self.api, function(shelf, err)
+        local ok, cb_err = pcall(function()
+            if not shelf then
+                self:showInfo(_("读取微信读书书架失败：") .. tostring(err))
+                return
+            end
+            local all_books = shelf.books or {}
+            local matches = {}
+            local lt = local_title:lower()
+            for _, book in ipairs(all_books) do
+                local bt = tostring(book.title or ""):lower()
+                if lt ~= "" and bt ~= ""
+                    and (bt == lt or bt:find(lt, 1, true) or lt:find(bt, 1, true)) then
+                    matches[#matches + 1] = book
+                end
+            end
+            self:showBindPicker(local_book, matches, all_books)
+        end)
+        if not ok then
+            logger.err("WeReadSync: prompt bind failed", tostring(cb_err))
+        end
+    end)
+    if not started then
+        self:showInfo(_("无法开始读取书架：") .. tostring(start_err))
+    end
+end
+
+-- 关联选择器：优先展示匹配项，也提供完整书架手动选择。
+function WeReadSync:showBindPicker(local_book, matches, all_books)
+    local file_path = local_book.file_path
+    local local_title = tostring(local_book.title or "")
+    local items = {}
+    local chooser
+
+    local function pick(book)
+        if chooser then UIManager:close(chooser) end
+        self:bindLocalFileToCloudBook(file_path, book)
+    end
+
+    if #matches > 0 then
+        items[#items + 1] = {
+            text = string.format(_("为「%s」找到 %d 本匹配书籍："), local_title, #matches),
+            bold = true,
+            select_enabled = false,
+        }
+        for _, book in ipairs(matches) do
+            items[#items + 1] = {
+                text = tostring(book.title or book.book_id),
+                mandatory = tostring(book.author or ""),
+                callback = function() pick(book) end,
+            }
+        end
+    else
+        items[#items + 1] = {
+            text = _("未找到同名书籍，可从完整书架手动选择"),
+            select_enabled = false,
+            dim = true,
+        }
+    end
+
+    items[#items + 1] = {
+        text = _("从微信读书书架手动选择……"),
+        callback = function()
+            if chooser then UIManager:close(chooser) end
+            self:showCloudBookPicker(file_path, all_books)
+        end,
+    }
+
+    chooser = ShelfMenu:new{
+        title = string.format(_("关联本地书籍「%s」"), local_title),
+        close_callback = function() end,
+    }
+    chooser:showList(items)
+    UIManager:show(chooser)
+end
+
+-- 完整云端书架手动选择。
+function WeReadSync:showCloudBookPicker(file_path, books)
+    local items = {}
+    for _, book in ipairs(books or {}) do
+        items[#items + 1] = {
+            text = tostring(book.title or book.book_id),
+            mandatory = tostring(book.author or ""),
+            callback = function()
+                self:bindLocalFileToCloudBook(file_path, book)
+            end,
+        }
+    end
+    if #items == 0 then
+        self:showInfo(_("微信读书书架没有可关联的电子书。"))
+        return
+    end
+    local chooser
+    chooser = ShelfMenu:new{
+        title = _("选择要关联的微信读书书籍"),
+        close_callback = function() if chooser then UIManager:close(chooser) end end,
+    }
+    chooser:showList(items)
+    UIManager:show(chooser)
 end
 
 function WeReadSync:showCloudProgressForBook(book, title)
@@ -874,7 +1008,7 @@ function WeReadSync:syncCurrentBook(options)
             return
         end
         if snapshot.status == "unbound" then
-            if not automatic then self:showInfo(_("当前本地书籍尚未绑定微信读书书籍，请先从微信读书书架选择并绑定。")) end
+            if not automatic then self:showInfo(_("当前本地书籍尚未关联微信读书书籍，请到书架里选择并关联。")) end
             resumeAutoSyncAfterCheckpoint()
             return
         end
@@ -930,7 +1064,7 @@ function WeReadSync:addToMainMenu(menu_items)
                 callback = function() self:connectWeRead() end,
             },
             {
-                text = _("浏览微信读书书架"),
+                text = _("书架"),
                 callback = function() self:showBookShelf() end,
             },
             {

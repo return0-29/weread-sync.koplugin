@@ -1,0 +1,441 @@
+-- 书架视图：双标签页（本地书架 / 微信读书书架）+ 搜索。
+--
+-- 本地书架列出 KOReader 阅读历史里的本地书，按「已关联 / 未关联」分组；
+-- 微信读书书架用封面网格展示云端书（仅展示，已关联的带角标）；
+-- 搜索走官方 Skills 接口 /store/search。
+--
+-- 所有业务动作（详情、关联、同步）都回传给 host（WeReadSync 实例），
+-- 本视图只负责组织数据与渲染，不复制业务逻辑。
+
+local Blitbuffer = require("ffi/blitbuffer")
+local Button = require("ui/widget/button")
+local CenterContainer = require("ui/widget/container/centercontainer")
+local Device = require("device")
+local Font = require("ui/font")
+local FrameContainer = require("ui/widget/container/framecontainer")
+local Geom = require("ui/geometry")
+local HorizontalGroup = require("ui/widget/horizontalgroup")
+local HorizontalSpan = require("ui/widget/horizontalspan")
+local InputDialog = require("ui/widget/inputdialog")
+local Size = require("ui/size")
+local TextWidget = require("ui/widget/textwidget")
+local UIManager = require("ui/uimanager")
+local VerticalGroup = require("ui/widget/verticalgroup")
+local VerticalSpan = require("ui/widget/verticalspan")
+local WidgetContainer = require("ui/widget/container/widgetcontainer")
+local Screen = Device.screen
+local _ = require("gettext")
+local logger = require("logger")
+
+local ShelfMenu = require("weread_sync/shelf_menu")
+local LocalShelf = require("weread_sync/local_shelf")
+local ShelfBooks = require("weread_sync/shelf_books")
+local CoverCache = require("weread_sync/cover_cache")
+
+local ShelfView = WidgetContainer:extend{
+    name = "weread_sync_shelf",
+    tab = "local", -- "local" | "cloud" | "search"
+}
+
+local TAB_HEIGHT = function() return Screen:scaleBySize(44) end
+
+-- ---------------------------------------------------------------------------
+-- 数据辅助
+-- ---------------------------------------------------------------------------
+local function linkedBookIds(settings)
+    local ids = {}
+    local bindings = settings and settings:get("book_bindings", {}) or {}
+    for _, binding in pairs(bindings) do
+        if type(binding) == "table" and tostring(binding.book_id or "") ~= "" then
+            ids[tostring(binding.book_id)] = true
+        end
+    end
+    return ids
+end
+
+-- ---------------------------------------------------------------------------
+-- 生命周期
+-- ---------------------------------------------------------------------------
+function ShelfView:init()
+    local host = self.host
+    self.settings = host.settings
+    self.api = host.api
+    self.closed = false
+    self.cloud_books = nil
+    self.cloud_error = nil
+
+    local screen_w = Screen:getWidth()
+    local screen_h = Screen:getHeight()
+    local tab_h = TAB_HEIGHT()
+    self.menu_w = screen_w
+    self.menu_h = screen_h - tab_h
+    self.dimen = Geom:new{ x = 0, y = 0, w = screen_w, h = screen_h }
+
+    self.menu = ShelfMenu:new{
+        covers_fullscreen = false,
+        width = self.menu_w,
+        height = self.menu_h,
+        close_callback = function() self:closeView() end,
+        onMenuSelect = function(menu, book)
+            self:openCloudBook(book)
+        end,
+    }
+
+    self[1] = VerticalGroup:new{
+        self:buildTabBar(),
+        self.menu,
+    }
+
+    -- 默认进入本地书架。
+    self:switchTab("local")
+end
+
+function ShelfView:closeView()
+    if self.closed then return end
+    self.closed = true
+    UIManager:close(self)
+end
+
+function ShelfView:onCloseWidget()
+    self.closed = true
+    UIManager:setDirty(nil, function() return "partial", self.dimen end)
+end
+
+-- ---------------------------------------------------------------------------
+-- Tab 栏
+-- ---------------------------------------------------------------------------
+local function tabLabel(tab)
+    if tab == "local" then return _("本地书架") end
+    if tab == "cloud" then return _("微信读书书架") end
+    return _("搜索")
+end
+
+function ShelfView:buildTabBar()
+    local screen_w = Screen:getWidth()
+    local tab_h = TAB_HEIGHT()
+    local tab_w = math.floor(screen_w / 3)
+    local group = HorizontalGroup:new{}
+    local tabs = { "local", "cloud", "search" }
+    for _, tab in ipairs(tabs) do
+        local active = self.tab == tab
+        group[#group + 1] = Button:new{
+            text = (active and "▸ " or "   ") .. tabLabel(tab),
+            width = tab_w,
+            height = tab_h,
+            bordersize = 0,
+            margin = 0,
+            show_parent = self,
+            callback = function() self:switchTab(tab) end,
+        }
+    end
+    return FrameContainer:new{
+        dimen = Geom:new{ w = screen_w, h = tab_h },
+        padding = 0,
+        bordersize = 0,
+        background = Blitbuffer.COLOR_WHITE,
+        group,
+    }
+end
+
+function ShelfView:refreshTabBar()
+    -- 重建整个视图的顶部 tab 栏。简单起见，替换 self[1] 的 tab 栏。
+    local group = VerticalGroup:new{
+        self:buildTabBar(),
+        self.menu,
+    }
+    self[1] = group
+    UIManager:setDirty(self, function() return "ui", self.dimen end)
+end
+
+-- ---------------------------------------------------------------------------
+-- Tab 切换
+-- ---------------------------------------------------------------------------
+function ShelfView:switchTab(tab)
+    if self.closed then return end
+    self.tab = tab
+    if tab == "local" then
+        self.menu.title = _("本地书架")
+        self:showLocalShelf()
+    elseif tab == "cloud" then
+        self.menu.title = _("微信读书书架")
+        self:showCloudShelf()
+    else
+        self.menu.title = _("搜索书籍")
+        self:startSearch()
+    end
+    self:refreshTabBar()
+end
+
+-- ---------------------------------------------------------------------------
+-- 本地书架
+-- ---------------------------------------------------------------------------
+function ShelfView:showLocalShelf()
+    local books = LocalShelf.enumerate(self.settings)
+    local linked, unlinked = LocalShelf.group(books)
+    local items = {}
+
+    if #books == 0 then
+        items[#items + 1] = {
+            text = _("还没有本地阅读记录"),
+            select_enabled = false,
+            dim = true,
+        }
+        items[#items + 1] = {
+            text = _("在 KOReader 中打开任意书籍后，它会出现在这里"),
+            select_enabled = false,
+            dim = true,
+        }
+        self.menu:showList(items)
+        return
+    end
+
+    if #linked > 0 then
+        items[#items + 1] = {
+            text = string.format(_("已关联 · 可同步（%d）"), #linked),
+            bold = true,
+            select_enabled = false,
+        }
+        for _, book in ipairs(linked) do
+            items[#items + 1] = self:localBookItem(book)
+        end
+    end
+    if #unlinked > 0 then
+        items[#items + 1] = {
+            text = string.format(_("未关联（%d）"), #unlinked),
+            bold = true,
+            select_enabled = false,
+        }
+        for _, book in ipairs(unlinked) do
+            items[#items + 1] = self:localBookItem(book)
+        end
+    end
+
+    self.menu:showList(items)
+end
+
+function ShelfView:localBookItem(book)
+    return {
+        text = book.title,
+        mandatory = book.linked and _("已关联") or _("未关联"),
+        dim = not book.linked,
+        callback = function()
+            self:openLocalBook(book)
+        end,
+    }
+end
+
+function ShelfView:openLocalBook(book)
+    if book.linked then
+        self:callHost("showLocalBookMenu", book)
+    else
+        self:callHost("promptBindLocalBook", book)
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- 微信读书书架（仅展示）
+-- ---------------------------------------------------------------------------
+function ShelfView:showCloudShelf()
+    if self.cloud_books then
+        self:renderCloudShelf(self.cloud_books)
+        return
+    end
+    self.menu:showList({
+        { text = _("正在获取微信读书书架……"), select_enabled = false, dim = true },
+    })
+    if self.cloud_loading then return end
+    self.cloud_loading = true
+
+    local started, start_err = pcall(self.api.getShelfAsync, self.api, function(shelf, err)
+        self.cloud_loading = false
+        if self.closed then return end
+        if not shelf then
+            self.cloud_error = err
+            self.menu:showList({
+                { text = _("读取微信读书书架失败"), select_enabled = false },
+                { text = tostring(err or ""), select_enabled = false, dim = true },
+                {
+                    text = _("轻触重试"),
+                    callback = function()
+                        self.cloud_books = nil
+                        self:showCloudShelf()
+                    end,
+                },
+            })
+            return
+        end
+        self.cloud_error = nil
+        self.cloud_books = shelf
+        self:renderCloudShelf(shelf)
+    end)
+    if not started then
+        self.cloud_loading = false
+        logger.warn("weread_sync: shelf view cloud load failed to start", tostring(start_err))
+    end
+end
+
+function ShelfView:renderCloudShelf(shelf)
+    local books = ShelfBooks.prepare(shelf.books or {})
+    if #books == 0 then
+        self.menu:showList({
+            { text = _("微信读书书架没有可显示的电子书"), select_enabled = false, dim = true },
+        })
+        return
+    end
+    local ids = linkedBookIds(self.settings)
+    for _, book in ipairs(books) do
+        book.linked = ids[tostring(book.book_id)] == true
+    end
+    self.menu:showGrid(books, function(menu, book)
+        self:openCloudBook(book)
+    end)
+    self:requestCloudCovers(books)
+end
+
+function ShelfView:openCloudBook(book)
+    self:callHost("showBookDetails", book)
+end
+
+function ShelfView:requestCloudCovers(books)
+    local records = ShelfBooks.missingCoverRecords(books, 1, math.min(#books, 24))
+    if #records == 0 then return end
+    local by_id = {}
+    for _, book in ipairs(books) do by_id[tostring(book.book_id)] = book end
+    local started, start_err = pcall(CoverCache.downloadAsync, CoverCache, records, function(paths)
+        if self.closed then return end
+        for _, record in ipairs(records) do
+            local book = by_id[tostring(record.book_id)]
+            if book then
+                book.cover_loaded = true
+                book.cover_path = paths and paths[tostring(record.book_id)] or book.cover_path
+            end
+        end
+        if self.tab == "cloud" then self.menu:updateItems() end
+    end)
+    if not started then
+        logger.warn("weread_sync: shelf view cover download failed to start", tostring(start_err))
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- 搜索（官方 Skills 接口）
+-- ---------------------------------------------------------------------------
+function ShelfView:startSearch()
+    self.menu:showList({
+        { text = _("输入书名或作者，搜索微信读书书城"), select_enabled = false, dim = true },
+        {
+            text = _("轻触开始搜索"),
+            callback = function() self:showSearchInput() end,
+        },
+    })
+    self:showSearchInput()
+end
+
+function ShelfView:showSearchInput()
+    local dialog
+    dialog = InputDialog:new{
+        title = _("搜索微信读书书城"),
+        input_hint = _("输入书名或作者"),
+        buttons = {
+            {
+                {
+                    text = _("取消"),
+                    callback = function() UIManager:close(dialog) end,
+                },
+                {
+                    text = _("搜索"),
+                    callback = function()
+                        local keyword = dialog:getInputText()
+                        UIManager:close(dialog)
+                        self:runSearch(keyword)
+                    end,
+                },
+            },
+        },
+    }
+    UIManager:show(dialog)
+end
+
+function ShelfView:runSearch(keyword)
+    keyword = tostring(keyword or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if keyword == "" then
+        self.menu:showList({
+            { text = _("请输入要搜索的书名或作者"), select_enabled = false, dim = true },
+        })
+        return
+    end
+    self.menu:showList({
+        { text = string.format(_("正在搜索「%s」……"), keyword), select_enabled = false, dim = true },
+    })
+
+    local started, start_err = pcall(self.api.searchBooksAsync, self.api, keyword, {}, function(result, err)
+        if self.closed then return end
+        if not result then
+            self.menu:showList({
+                { text = _("搜索服务暂时不可用"), select_enabled = false },
+                { text = tostring(err or ""), select_enabled = false, dim = true },
+            })
+            return
+        end
+        self:renderSearchResults(keyword, result.books or {})
+    end)
+    if not started then
+        logger.warn("weread_sync: shelf view search failed to start", tostring(start_err))
+    end
+end
+
+function ShelfView:renderSearchResults(keyword, books)
+    if #books == 0 then
+        self.menu:showList({
+            { text = string.format(_("没有找到与「%s」相关的结果"), keyword), select_enabled = false, dim = true },
+            { text = _("轻触重新搜索"), callback = function() self:startSearch() end },
+        })
+        return
+    end
+    local items = {}
+    items[#items + 1] = {
+        text = string.format(_("找到 %d 个结果"), #books),
+        bold = true,
+        select_enabled = false,
+    }
+    for _, book in ipairs(books) do
+        local author = tostring(book.author or "")
+        local rating = tonumber(book.rating)
+        local mandatory = author
+        if rating then
+            mandatory = mandatory ~= "" and (mandatory .. " · " .. string.format("%.1f", rating / 10))
+                or string.format(_("评分 %.1f"), rating / 10)
+        end
+        items[#items + 1] = {
+            text = tostring(book.title or book.book_id or ""),
+            mandatory = mandatory,
+            callback = function()
+                self:callHost("showBookDetails", book)
+            end,
+        }
+    end
+    self.menu:showList(items)
+end
+
+-- ---------------------------------------------------------------------------
+-- host 调用（pcall 保护）
+-- ---------------------------------------------------------------------------
+function ShelfView:callHost(method, ...)
+    local host = self.host
+    if type(host) ~= "table" or type(host[method]) ~= "function" then
+        if type(host) == "table" and type(host.showInfo) == "function" then
+            host:showInfo(_("该操作暂不可用：") .. tostring(method))
+        end
+        return false
+    end
+    local ok, err = pcall(host[method], host, ...)
+    if not ok then
+        logger.warn("weread_sync: shelf view host call failed", method, tostring(err))
+        if type(host.showInfo) == "function" then
+            host:showInfo(_("操作失败：") .. tostring(err))
+        end
+    end
+    return ok
+end
+
+return ShelfView

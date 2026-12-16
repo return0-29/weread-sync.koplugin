@@ -443,7 +443,7 @@ end
 
 local function descriptors()
     return {
-        action("weread_shelf", _("微信读书书架"), "nerd:F405", "dialog", function()
+        action("weread_shelf", _("书架"), "nerd:F405", "dialog", function()
             return Bridge.call("showBookShelf", { prefer = "fm" })
         end),
         action("weread_sync_now", _("手动同步当前书籍"), "nerd:E28B", "dialog", function()

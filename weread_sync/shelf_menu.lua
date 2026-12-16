@@ -1,4 +1,9 @@
 -- Cover-grid bookshelf built on KOReader's Menu paging and focus management.
+-- Supports two render modes:
+--   * "grid" (cloud shelf): a cover grid, with an "已关联" badge on books that
+--     are bound to a local file.
+--   * "list" (local shelf / search results): the native Menu list rendering,
+--     the caller supplies fully formed Menu items (text/mandatory/dim/callback).
 local Blitbuffer = require("ffi/blitbuffer")
 local Button = require("ui/widget/button")
 local CenterContainer = require("ui/widget/container/centercontainer")
@@ -10,6 +15,7 @@ local HorizontalGroup = require("ui/widget/horizontalgroup")
 local HorizontalSpan = require("ui/widget/horizontalspan")
 local ImageWidget = require("ui/widget/imagewidget")
 local Menu = require("ui/widget/menu")
+local OverlapGroup = require("ui/widget/overlapgroup")
 local Screen = Device.screen
 local Size = require("ui/size")
 local TextBoxWidget = require("ui/widget/textboxwidget")
@@ -23,6 +29,7 @@ local ShelfMenu = Menu:extend{
     covers_fullscreen = true,
     is_borderless = true,
     is_enable_shortcut = false,
+    view_mode = "grid", -- "grid" | "list"
 }
 
 local function createCover(path, width, height, loaded)
@@ -55,6 +62,22 @@ local function createCover(path, width, height, loaded)
     }
 end
 
+local function createBadge(text)
+    return FrameContainer:new{
+        overlap_align = "right",
+        padding = Screen:scaleBySize(3),
+        padding_h = Screen:scaleBySize(6),
+        margin = 0,
+        bordersize = 0,
+        background = Blitbuffer.COLOR_BLACK,
+        TextWidget:new{
+            text = text,
+            face = Font:getFace("xx_smallinfofont", 12),
+            fgcolor = Blitbuffer.COLOR_WHITE,
+        },
+    }
+end
+
 local function createCard(menu, item, width, height, cover_width, cover_height)
     local padding = Screen:scaleBySize(4)
     local text_width = math.max(1, width - 2 * padding)
@@ -66,11 +89,20 @@ local function createCard(menu, item, width, height, cover_width, cover_height)
     local title_text = top_label .. tostring(item.title or item.book_id or "")
     local category_text = tostring(item.category or "")
 
+    local cover_widget = createCover(item.cover_path, cover_width, cover_height,
+        item.cover_loaded or not item.cover_url)
+    if item.linked then
+        cover_widget = OverlapGroup:new{
+            dimen = Geom:new{ w = cover_width, h = cover_height },
+            cover_widget,
+            createBadge(_("已关联")),
+        }
+    end
+
     local content = VerticalGroup:new{
         CenterContainer:new{
             dimen = Geom:new{ w = text_width, h = cover_height },
-            createCover(item.cover_path, cover_width, cover_height,
-                item.cover_loaded or not item.cover_url),
+            cover_widget,
         },
         VerticalSpan:new{ width = gap },
         CenterContainer:new{
@@ -144,10 +176,35 @@ function ShelfMenu:init()
     self.items_per_page = self.grid_page_size
     self.items_per_page_default = self.grid_page_size
     self.items_font_size = 20
+    self.view_mode = "grid"
     Menu.init(self)
 end
 
+--- Renders a cover grid of cloud books. on_select(menu, book) handles taps.
+function ShelfMenu:showGrid(books, on_select)
+    self.view_mode = "grid"
+    self.item_table = books or {}
+    self.onMenuSelect = on_select or self.onMenuSelect
+    self.page = 1
+    self:updateItems()
+end
+
+--- Renders a native Menu list. items are fully formed Menu entries
+-- ({ text, mandatory, dim, bold, callback, ... }).
+function ShelfMenu:showList(items)
+    self.view_mode = "list"
+    self.item_table = items or {}
+    self.page = 1
+    self:updateItems()
+end
+
 function ShelfMenu:updateItems(select_number, no_recalculate_dimen)
+    if self.view_mode == "list" then
+        -- Native list rendering: item entries already carry text/callback.
+        Menu.updateItems(self, select_number, no_recalculate_dimen)
+        return
+    end
+
     local old_dimen = self.dimen and self.dimen:copy()
     self.layout = {}
     self.item_group:clear()

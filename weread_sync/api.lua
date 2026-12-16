@@ -158,6 +158,84 @@ function API:getShelfAsync(callback)
     end)
 end
 
+-- ---------------------------------------------------------------------------
+-- 书城搜索（官方 Skills 接口 /store/search）
+-- ---------------------------------------------------------------------------
+
+--- 构造搜索请求参数。scope 默认 10（电子书）。
+local function search_params(keyword, options)
+    options = options or {}
+    local params = {
+        keyword = keyword,
+        context = type(options.context) == "string" and options.context
+            or ("在 KOReader 微信读书插件中搜索：" .. keyword),
+        scope = tonumber(options.scope) or 10,
+    }
+    if tonumber(options.max_idx) then params.maxIdx = tonumber(options.max_idx) end
+    if tonumber(options.count) then params.count = tonumber(options.count) end
+    return params
+end
+
+--- 把 /store/search 的 V3 回包规整成统一的书对象列表。
+local function normalize_search(result)
+    local body = response_body(result)
+    if type(body) ~= "table" then return nil, "invalid_search_response" end
+    local books = {}
+    for _, group in ipairs(type(body.results) == "table" and body.results or {}) do
+        if type(group) == "table" and type(group.books) == "table" then
+            for _, item in ipairs(group.books) do
+                local bi = type(item) == "table" and type(item.bookInfo) == "table"
+                    and item.bookInfo or {}
+                local id = bi.bookId or bi.book_id or bi.id
+                if id ~= nil and tostring(id) ~= "" then
+                    books[#books + 1] = {
+                        book_id = tostring(id),
+                        title = tostring(bi.title or bi.bookName or ""),
+                        author = tostring(bi.author or ""),
+                        cover = type(bi.cover) == "string" and bi.cover or nil,
+                        intro = tostring(bi.intro or ""),
+                        category = tostring(bi.category or ""),
+                        publisher = tostring(bi.publisher or ""),
+                        rating = tonumber(item.newRating),
+                        reading_count = tonumber(item.readingCount),
+                        raw = bi,
+                    }
+                end
+            end
+        end
+    end
+    return {
+        books = books,
+        has_more = body.hasMore == 1 or body.hasMore == true,
+        sid = body.sid,
+        raw = result,
+    }
+end
+
+--- 同步搜索电子书。返回 { books, has_more, sid, raw } 或 nil, err。
+function API:searchBooks(keyword, options)
+    if type(keyword) ~= "string" or keyword == "" then
+        return nil, "keyword_required"
+    end
+    local result, err = self:request("/store/search", search_params(keyword, options))
+    if not result then return nil, err end
+    return normalize_search(result)
+end
+
+--- 异步搜索电子书（走子进程，不阻塞 UI 线程）。
+function API:searchBooksAsync(keyword, options, callback)
+    if type(keyword) ~= "string" or keyword == "" then
+        callback(nil, "keyword_required")
+        return
+    end
+    self:requestAsync("/store/search", search_params(keyword, options),
+        function(result, err)
+            if not result then callback(nil, err); return end
+            local normalized, parse_err = normalize_search(result)
+            callback(normalized, parse_err)
+        end)
+end
+
 function API:getBookInfo(book_id)
     assert(type(book_id) == "string" and book_id ~= "", "book_id is required")
     return self:request("/book/info", { bookId = book_id })

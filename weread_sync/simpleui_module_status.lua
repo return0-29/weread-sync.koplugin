@@ -218,7 +218,7 @@ function M.getMenuItems(ctx_menu)
     local items = {}
 
     items[#items + 1] = {
-        text = _lc("打开微信读书书架"),
+        text = _lc("打开书架"),
         callback = function() Bridge.call("showBookShelf", { prefer = "fm" }) end,
     }
 

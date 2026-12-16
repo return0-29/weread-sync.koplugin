@@ -244,8 +244,8 @@ end
 local M = {}
 
 M.id          = MODULE_ID
-M.name        = _("微信读书书架")
-M.label       = _("微信读书书架")
+M.name        = _("书架")
+M.label       = _("书架")
 M.category    = "books"
 M.enabled_key = MODULE_ID .. "_enabled"
 M.default_on  = false
@@ -317,7 +317,7 @@ function M.getMenuItems(ctx_menu)
     }
 
     items[#items + 1] = {
-        text = _lc("打开微信读书书架"),
+        text = _lc("打开书架"),
         callback = function() Bridge.call("showBookShelf", { prefer = "fm" }) end,
     }
 

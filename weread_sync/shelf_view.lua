@@ -17,7 +17,7 @@ local FrameContainer = require("ui/widget/container/framecontainer")
 local Geom = require("ui/geometry")
 local HorizontalGroup = require("ui/widget/horizontalgroup")
 local HorizontalSpan = require("ui/widget/horizontalspan")
-local InputDialog = require("ui/widget/inputdialog")
+local InputText = require("ui/widget/inputtext")
 local Size = require("ui/size")
 local TextWidget = require("ui/widget/textwidget")
 local UIManager = require("ui/uimanager")
@@ -328,79 +328,71 @@ end
 -- ---------------------------------------------------------------------------
 function ShelfView:buildSearchBar()
     local screen_w = Screen:getWidth()
-    local bar_h = Screen:scaleBySize(40)
+    local bar_h = Screen:scaleBySize(44)
+    local pad = Screen:scaleBySize(6)
+    local gap = Screen:scaleBySize(8)
+    local btn_w = Screen:scaleBySize(96)
+    local input_w = screen_w - btn_w - gap - 2 * pad - Screen:scaleBySize(10)
+
     local keyword = self.tab == "local" and self.local_keyword or self.cloud_keyword
     local placeholder = self.tab == "local" and _("搜索本地书架") or _("搜索微信读书书架")
-    local text
-    if keyword and keyword ~= "" then
-        text = string.format(_("搜索：%s（轻触清除）"), keyword)
-    else
-        text = placeholder
-    end
-    local bar = Button:new{
-        text = text,
-        width = screen_w,
+    local has_keyword = keyword and keyword ~= ""
+
+    self.search_input = InputText:new{
+        parent = self,
+        text = keyword or "",
+        hint = placeholder,
+        width = input_w,
+        height = bar_h,
+        margin = 0,
+        padding = 0,
+        face = Font:getFace("smallinfofont"),
+        enter_callback = function()
+            self:runSearch(self.search_input:getText())
+        end,
+    }
+    self.search_input:unfocus()
+
+    local action_btn = Button:new{
+        text = has_keyword and _("清除") or _("搜索"),
+        width = btn_w,
         height = bar_h,
         bordersize = 0,
         margin = 0,
         show_parent = self,
-        callback = function() self:onSearchBarTap() end,
+        callback = function()
+            if has_keyword then
+                self:clearSearch()
+            else
+                self:runSearch(self.search_input:getText())
+            end
+        end,
     }
+
     return FrameContainer:new{
-        dimen = Geom:new{ w = screen_w, h = bar_h },
-        padding = 0,
+        dimen = Geom:new{ w = screen_w, h = bar_h + 2 * pad + Screen:scaleBySize(6) },
+        padding = pad,
         bordersize = 0,
         background = Blitbuffer.COLOR_LIGHT_GRAY,
-        bar,
-    }
-end
-
-function ShelfView:onSearchBarTap()
-    if self.tab == "local" then
-        if self.local_keyword and self.local_keyword ~= "" then
-            self.local_keyword = nil
-            self:showLocalShelf()
-            self:rebuildTopBar()
-        else
-            self:showSearchInput()
-        end
-    else
-        if self.cloud_keyword and self.cloud_keyword ~= "" then
-            self.cloud_keyword = nil
-            self.cloud_search_results = nil
-            self:showCloudShelf()
-            self:rebuildTopBar()
-        else
-            self:showSearchInput()
-        end
-    end
-end
-
-function ShelfView:showSearchInput()
-    local title = self.tab == "local" and _("搜索本地书架") or _("搜索微信读书书架")
-    local hint = self.tab == "local" and _("输入书名或作者（仅本地）") or _("输入书名或作者")
-    local dialog
-    dialog = InputDialog:new{
-        title = title,
-        input_hint = hint,
-        buttons = {
-            {
-                {
-                    text = _("取消"),
-                    callback = function() UIManager:close(dialog) end,
-                },
-                {
-                    text = _("搜索"),
-                    callback = function()
-                        local keyword = dialog:getInputText()
-                        UIManager:close(dialog)
-                        self:runSearch(keyword)
-                    end,
-                },
-            },
+        HorizontalGroup:new{
+            align = "center",
+            self.search_input,
+            HorizontalSpan:new{ width = gap },
+            action_btn,
         },
     }
-    UIManager:show(dialog)
+end
+
+function ShelfView:clearSearch()
+    if self.tab == "local" then
+        self.local_keyword = nil
+        self:showLocalShelf()
+    else
+        self.cloud_keyword = nil
+        self.cloud_search_results = nil
+        self:showCloudShelf()
+    end
+    self:rebuildTopBar()
 end
 
 function ShelfView:runSearch(keyword)

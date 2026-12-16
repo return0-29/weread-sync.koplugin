@@ -174,12 +174,23 @@ function WeReadSync:showInfo(message)
     UIManager:show(InfoMessage:new{ text = message })
 end
 
+-- Unified authorization entry point: one QR scan authenticates the Web Reader
+-- session and obtains the official Skills API Key. Fallback for manual pasting
+-- remains available via configureApiKey.
+function WeReadSync:connectWeRead()
+    if self.qr_login and type(self.qr_login.start) == "function" then
+        self.qr_login:start()
+    else
+        self:showInfo(_("扫码连接组件不可用。"))
+    end
+end
+
 function WeReadSync:configureApiKey()
     local dialog
     dialog = InputDialog:new{
-        title = _("微信读书 Skill API Key"),
+        title = _("手动设置 Skill API Key"),
         input = self.settings:get("api_key", ""),
-        input_hint = _("粘贴从微信读书 Skill 获取的 API Key"),
+        input_hint = _("粘贴从微信读书 Skill 获取的 wrk- 开头的 API Key"),
         text_type = "password",
         buttons = {{
             {
@@ -217,7 +228,7 @@ end
 
 function WeReadSync:showBookShelf()
     if self.settings:get("api_key", "") == "" then
-        self:showInfo(_("请先设置微信读书 Skill API Key。"))
+        self:showInfo(_("请先「扫码连接微信读书」获取 Skill API Key。"))
         return
     end
 
@@ -841,7 +852,7 @@ function WeReadSync:syncCurrentBook(options)
         return
     end
     if self.settings:get("api_key", "") == "" then
-        if not automatic then self:showInfo(_("请先设置微信读书 Skill API Key。")) end
+        if not automatic then self:showInfo(_("请先「扫码连接微信读书」获取 Skill API Key。")) end
         resumeAutoSyncAfterCheckpoint()
         return
     end
@@ -892,11 +903,20 @@ end
 
 function WeReadSync:showWebSessionStatus()
     local cookies = self.settings:getWebCookies()
+    local api_key = self.settings:get("api_key", "")
+    local lines = {}
     if Cookie.hasLogin(cookies) then
-        self:showInfo(_("Web Reader 登录凭据已保存在本机。\nCookie 与 Skill API Key 分开保存。"))
+        lines[#lines + 1] = _("Web Reader 登录凭据：已保存。")
     else
-        self:showInfo(_("尚未完成 Web Reader 扫码登录。\nSkill API Key 不代表已登录 Web Reader。"))
+        lines[#lines + 1] = _("Web Reader 登录凭据：未登录。")
     end
+    if api_key ~= "" then
+        lines[#lines + 1] = _("Skill API Key：已保存。")
+    else
+        lines[#lines + 1] = _("Skill API Key：未设置。")
+    end
+    lines[#lines + 1] = _("推荐使用「扫码连接微信读书」，一次扫码同时完成两项授权。")
+    self:showInfo(table.concat(lines, "\n"))
 end
 
 function WeReadSync:addToMainMenu(menu_items)
@@ -905,26 +925,26 @@ function WeReadSync:addToMainMenu(menu_items)
         sorting_hint = "tools",
         sub_item_table = {
             {
-                text = _("设置 Skill API Key"),
-                callback = function() self:configureApiKey() end,
+                text = _("扫码连接微信读书"),
+                callback = function() self:connectWeRead() end,
             },
             {
                 text = _("浏览微信读书书架"),
                 callback = function() self:showBookShelf() end,
             },
             {
-                text = _("扫码登录 Web Reader"),
-                callback = function() self.qr_login:start() end,
+                text = _("手动设置 Skill API Key"),
+                callback = function() self:configureApiKey() end,
             },
             {
-                text = _("取消 Web Reader 登录"),
+                text = _("取消扫码连接"),
                 callback = function()
                     self.qr_login:cancel()
                     self:showInfo(_("已取消当前扫码登录流程。"))
                 end,
             },
             {
-                text = _("查看 Web Reader 登录状态"),
+                text = _("查看登录与授权状态"),
                 callback = function() self:showWebSessionStatus() end,
             },
             {

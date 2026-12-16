@@ -461,17 +461,13 @@ local function descriptors()
             local ok, value = pcall(host.settings.get, host.settings, "auto_sync", false)
             return ok and value == true
         end),
-        action("weread_api_key", _("设置 Skill API Key"), "nerd:F462", "dialog", function()
+        action("weread_api_key", _("手动设置 Skill API Key"), "nerd:F462", "dialog", function()
             return Bridge.call("configureApiKey", { prefer = "fm" })
         end),
-        action("weread_qr_login", _("扫码登录 Web Reader"), "nerd:ECA8", "dialog", function()
-            local host = Bridge.host()
-            if not host or type(host.qr_login) ~= "table" then return false, "no_host" end
-            local ok, err = pcall(host.qr_login.start, host.qr_login)
-            if not ok then return false, err end
-            return true
+        action("weread_qr_login", _("扫码连接微信读书"), "nerd:ECA8", "dialog", function()
+            return Bridge.call("connectWeRead", { prefer = "fm" })
         end),
-        action("weread_web_status", _("查看 Web Reader 登录状态"), "nerd:EB30", "dialog", function()
+        action("weread_web_status", _("查看登录与授权状态"), "nerd:EB30", "dialog", function()
             return Bridge.call("showWebSessionStatus", { prefer = "fm" })
         end),
         action("weread_unbind", _("解除当前书籍绑定"), "nerd:EB24", "dialog", function()

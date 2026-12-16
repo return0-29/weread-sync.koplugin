@@ -29,9 +29,9 @@ SimpleUI 是可选依赖，需自行下载 [simpleui.koplugin](https://github.co
 | 微信读书书架 | 打开原有的封面网格书架 |
 | 手动同步当前书籍 | 需要正在阅读的书籍 |
 | 自动检查并提示同步 | 开关状态会反映在图标明暗上 |
-| 设置 Skill API Key | |
-| 扫码登录 Web Reader | |
-| 查看 Web Reader 登录状态 | |
+| 扫码连接微信读书 | 一次扫码同时完成 Web Reader 登录与 Skill API Key 获取 |
+| 手动设置 Skill API Key | 作为扫码连接失败时的兜底 |
+| 查看登录与授权状态 | 同时查看 Web Reader 与 Skill API Key 状态 |
 | 解除当前书籍绑定 | 需要正在阅读的书籍 |
 | 查看当前本地进度 | 需要正在阅读的书籍 |
 
@@ -45,11 +45,14 @@ SimpleUI 是可选依赖，需自行下载 [simpleui.koplugin](https://github.co
 ## 开始使用
 
 1. 将插件文件夹放入 KOReader 的 `plugins` 目录，然后重启 KOReader。
-2. 在 KOReader 主菜单的“微信读书进度同步”中设置微信读书 Skill API Key。
-3. 用 KOReader 打开已经保存在本地的书籍，在插件书架中选择对应的微信读书书籍并绑定。
-4. 选择“手动同步当前书籍”并根据提示决定使用本地进度还是云端进度。
+2. 在 KOReader 主菜单的“微信读书进度同步”中选择“扫码连接微信读书”，用手机微信扫码确认。
+3. 插件会完成官方授权：自动获取并保存 Skill API Key，同时保存 Web Reader 登录会话，并验证能否读取书架。
+4. 用 KOReader 打开已经保存在本地的书籍，在插件书架中选择对应的微信读书书籍并绑定。
+5. 选择“手动同步当前书籍”并根据提示决定使用本地进度还是云端进度。
 
-读取书架、书籍信息和云端进度需要 Skill API Key。将本地进度上传到微信读书还需要通过“扫码登录 Web Reader”完成登录；把云端进度同步到本地不需要 Web Reader 登录。
+> 扫码一次即可同时获得 Skill API Key 与 Web Reader 登录会话，无需再手动复制粘贴 API Key。若自动获取失败，可退回“手动设置 Skill API Key”。
+
+读取书架、书籍信息和云端进度需要 Skill API Key；将本地进度上传到微信读书还需要 Web Reader 登录会话；把云端进度同步到本地不需要 Web Reader 登录。两者都会在扫码连接时一并保存。
 
 ## 进度与内容范围
 
@@ -57,6 +60,7 @@ SimpleUI 是可选依赖，需自行下载 [simpleui.koplugin](https://github.co
 - Kindle 端的阅读时长不会采集或上报。
 - 插件读取同步所需的书名、作者、书籍信息、封面和阅读进度，不同步笔记、划线、想法或书评。
 - 进度上传使用 Web Reader 登录会话；Skill API Key 与登录会话保存在 KOReader 本机设置中。
+- Skill API Key 通过官方微信读书 Skill 页面的 `/api/skills/apikeyGet` 接口获取，插件不会自行拼凑 Key，也不会把扫码返回的 Cookie 当作 API Key。
 
 ## 许可
 

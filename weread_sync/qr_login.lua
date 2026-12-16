@@ -1,4 +1,6 @@
--- Web Reader QR login with an isolated temporary Cookie jar.
+-- Unified WeRead authorization: QR login with an isolated temporary Cookie jar.
+-- One scan authenticates the Web Reader session (wr_vid / wr_skey / wr_rt) and
+-- then exchanges that session for the official Skills API Key (wrk-...).
 local QRMessage = require("ui/widget/qrmessage")
 local InputDialog = require("ui/widget/inputdialog")
 local UIManager = require("ui/uimanager")
@@ -18,6 +20,9 @@ local BASE = "https://weread.qq.com"
 local SKILLS_PAGE = BASE .. "/r/weread-skills"
 local LOGIN_UID = BASE .. "/api/auth/getLoginUid"
 local LOGIN_INFO = BASE .. "/api/auth/getLoginInfo"
+-- Official Skills page endpoint that returns the wrk- prefixed API Key for the
+-- currently authenticated Web Reader session. We call it, never build a key.
+local SKILL_API_KEY = BASE .. "/api/skills/apikeyGet"
 local SESSION_SECONDS = 300
 
 local function decode(text)
@@ -28,6 +33,18 @@ end
 
 local function encode_error(err)
     return tostring(err or "Unknown error"):gsub("[%c]+", " "):sub(1, 240)
+end
+
+-- The Skills page returns the key in the "apikey" field (see the official
+-- /api/skills/apikeyGet contract). Accept a few casing variants defensively,
+-- but never fabricate a key: only a non-empty wrk- string is trusted.
+local function extract_api_key(data)
+    if type(data) ~= "table" then return nil end
+    local key = data.apikey or data.apiKey or data.api_key
+    if type(key) ~= "string" or key == "" then return nil end
+    key = key:gsub("^%s+", ""):gsub("%s+$", "")
+    if not key:match("^wrk%-%S") then return nil end
+    return key
 end
 
 function QRLogin:new(host, client, settings)
@@ -298,10 +315,87 @@ function QRLogin:_complete(result, generation)
         login_method = "qr",
         login_time = os.time(),
     })
+    -- Keep the authenticated jar for the Skills API Key exchange that follows.
+    self.login_cookies = cookies
+    self:_fetch_skill_api_key(generation, vid, skey)
+end
+
+-- After the Web Reader session is authenticated, the official Skills page
+-- exposes the same wr_vid / wr_skey identity through /api/skills/apikeyGet and
+-- returns the wrk- prefixed API Key. This is the programmatic equivalent of
+-- clicking "获取 API Key" on https://weread.qq.com/r/weread-skills; we never
+-- assemble a key from cookies or anywhere else.
+function QRLogin:_fetch_skill_api_key(generation, vid, skey)
+    self:_request_json(SKILL_API_KEY, {
+        method = "GET",
+        referer = SKILLS_PAGE,
+        accept = "application/json, text/plain, */*",
+        headers = {
+            ["x-vid"] = vid,
+            ["x-skey"] = skey,
+        },
+        timeout = 8,
+    }, generation, function(data, err)
+        if generation ~= self.generation then return end
+        local api_key = extract_api_key(data)
+        if not api_key then
+            self:_finish(generation, nil, err or _("官方接口未返回 API Key"))
+            return
+        end
+        self.settings:setApiKey(api_key)
+        self:_verify_skill_api_key(generation)
+    end)
+end
+
+-- Confirm the freshly saved Key can read the shelf (a lightweight round-trip
+-- through the official Agent Gateway). Failure here does not discard the Key:
+-- it is kept so the user can retry from the shelf without re-scanning.
+function QRLogin:_verify_skill_api_key(generation)
+    local api = self.host and self.host.api
+    if type(api) ~= "table" or type(api.getShelfAsync) ~= "function" then
+        self:_finish(generation, true, nil)
+        return
+    end
+    local started, start_err = pcall(api.getShelfAsync, api, function(shelf, err)
+        if generation ~= self.generation then return end
+        if shelf then
+            self:_finish(generation, true, nil)
+        else
+            self:_finish(generation, true, err or _("书架读取失败"))
+        end
+    end)
+    if not started then
+        self:_finish(generation, true, tostring(start_err))
+    end
+end
+
+-- Single terminal state for the unified QR flow. It reports the Web Reader
+-- session, the Skills API Key, and the shelf verification result together.
+function QRLogin:_finish(generation, api_key, reason)
+    if generation ~= self.generation then return end
     self.uid = nil
     self.login_cookies = nil
     self.started_at = nil
-    self.host:showInfo(_("微信读书 Web Reader 扫码登录成功。\n登录 Cookie 已保存在本机，与 Skill API Key 分开存储。"))
+
+    local parts = { _("微信读书扫码登录成功。") }
+    if api_key then
+        parts[#parts + 1] = _("已获取并保存 Skill API Key。")
+        if not reason then
+            parts[#parts + 1] = _("书架读取验证通过。")
+        else
+            parts[#parts + 1] = _("书架验证未通过：") .. tostring(reason)
+                .. _("（Key 已保存，可稍后直接打开书架重试。）")
+        end
+    else
+        parts[#parts + 1] = _("已保存 Web Reader 登录 Cookie，支持双向进度同步。")
+        parts[#parts + 1] = _("未能自动获取 Skill API Key：") .. tostring(reason)
+        parts[#parts + 1] = _("请稍后在「手动设置 Skill API Key」中粘贴。")
+    end
+    self.host:showInfo(table.concat(parts, "\n"))
 end
+
+-- Exposed for the spec suite: the only place that decides what counts as a
+-- valid API Key. It must come from the official endpoint as a wrk- string.
+QRLogin.extract_api_key = extract_api_key
 
 return QRLogin

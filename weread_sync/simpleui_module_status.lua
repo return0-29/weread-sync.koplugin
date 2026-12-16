@@ -49,7 +49,12 @@ local function collectRows()
     rows[#rows + 1] = {
         title = _("Skill API Key"),
         value = has_key and _("已设置") or _("未设置"),
-        run = function() return Bridge.call("configureApiKey", { prefer = "fm" }) end,
+        run = function()
+            if has_key then
+                return Bridge.call("configureApiKey", { prefer = "fm" })
+            end
+            return Bridge.call("connectWeRead", { prefer = "fm" })
+        end,
     }
 
     local ok_cookie, cookies = pcall(settings.getWebCookies, settings)
@@ -223,7 +228,12 @@ function M.getMenuItems(ctx_menu)
     }
 
     items[#items + 1] = {
-        text = _lc("设置 Skill API Key"),
+        text = _lc("扫码连接微信读书"),
+        callback = function() Bridge.call("connectWeRead", { prefer = "fm" }) end,
+    }
+
+    items[#items + 1] = {
+        text = _lc("手动设置 Skill API Key"),
         callback = function() Bridge.call("configureApiKey", { prefer = "fm" }) end,
     }
 

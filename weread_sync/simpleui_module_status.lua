@@ -1,8 +1,8 @@
 -- SimpleUI 首页模块：微信读书同步状态。
 --
--- 一组可点击的状态行：Skill API Key、Web Reader 登录、自动检查开关、
--- 已绑定书籍数量，以及（阅读中）当前书籍的绑定情况。点击直接触发插件
--- 原有动作，不复制任何业务逻辑。
+-- 一组可点击的状态行：微信读书授权、自动检查开关、已绑定书籍数量，
+-- 以及（阅读中）当前书籍的绑定情况。点击直接触发插件原有动作，不复制
+-- 任何业务逻辑。
 
 local CenterContainer = require("ui/widget/container/centercontainer")
 local Device          = require("device")
@@ -46,23 +46,18 @@ local function collectRows()
 
     local ok_key, api_key = pcall(settings.get, settings, "api_key", "")
     local has_key = ok_key and type(api_key) == "string" and api_key ~= ""
+    local ok_cookie, cookies = pcall(settings.getWebCookies, settings)
+    local logged_in = ok_cookie and Cookie.hasLogin(cookies)
+    local authorized = has_key and logged_in
     rows[#rows + 1] = {
-        title = _("Skill API Key"),
-        value = has_key and _("已设置") or _("未设置"),
+        title = _("微信读书授权"),
+        value = authorized and _("已连接") or _("未连接"),
         run = function()
-            if has_key then
-                return Bridge.call("configureApiKey", { prefer = "fm" })
+            if authorized then
+                return Bridge.call("showWebSessionStatus", { prefer = "fm" })
             end
             return Bridge.call("connectWeRead", { prefer = "fm" })
         end,
-    }
-
-    local ok_cookie, cookies = pcall(settings.getWebCookies, settings)
-    local logged_in = ok_cookie and Cookie.hasLogin(cookies)
-    rows[#rows + 1] = {
-        title = _("Web Reader 登录"),
-        value = logged_in and _("已登录") or _("未登录"),
-        run = function() return Bridge.call("showWebSessionStatus", { prefer = "fm" }) end,
     }
 
     local ok_auto, auto = pcall(settings.get, settings, "auto_sync", false)

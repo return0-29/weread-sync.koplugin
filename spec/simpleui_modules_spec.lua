@@ -187,6 +187,7 @@ local function makeHost(values, calls)
         showBookDetails = function(_, book) calls.details = book end,
         syncCurrentBook = function() calls.sync = (calls.sync or 0) + 1 end,
         configureApiKey = function() calls.api_key = (calls.api_key or 0) + 1 end,
+        connectWeRead = function() calls.connect = (calls.connect or 0) + 1 end,
         showWebSessionStatus = function() calls.web_status = (calls.web_status or 0) + 1 end,
         showLocalProgress = function() end,
         unbindCurrentBook = function() end,
@@ -248,7 +249,7 @@ assert(Bridge.shelfState().status == "no_api_key")
 local handlers = collectHandlers(widget, "onTap", nil, 0, {})
 assert(#handlers >= 1, "the notice must be tappable")
 handlers[1].fn()
-assert(calls.api_key == 1, "tapping the notice must open the API key dialog")
+assert(calls.connect == 1, "tapping the notice must start the unified scan flow")
 
 -- ── Host with an API key ───────────────────────────────────────────────────
 values.api_key = "secret"
@@ -306,7 +307,7 @@ assert(#handlers == 5, "five books fit once the row size is raised, got " .. #ha
 Bridge.resetShelf()
 widget = Status.build(WIDTH, ctx)
 handlers = collectHandlers(widget, "onTapWereadStatus", nil, 0, {})
-assert(#handlers == 4, "four rows without an open document, got " .. #handlers)
+assert(#handlers == 3, "three rows without an open document, got " .. #handlers)
 assert(Status.onResume(widget) == false)
 
 values.auto_sync = true
@@ -325,14 +326,14 @@ package.loaded["apps/reader/readerui"] = { instance = { [1] = reader_host } }
 
 widget = Status.build(WIDTH, ctx)
 handlers = collectHandlers(widget, "onTapWereadStatus", nil, 0, {})
-assert(#handlers == 5, "five rows while reading, got " .. #handlers)
-handlers[5].fn()
+assert(#handlers == 4, "four rows while reading, got " .. #handlers)
+handlers[4].fn()
 assert(reader_calls.sync == 1, "the current-book row must trigger a manual sync")
 
 -- The auto-sync row toggles the setting on the reader instance.
-handlers[3].fn()
+handlers[2].fn()
 assert(reader_values.auto_sync == true)
-handlers[3].fn()
+handlers[2].fn()
 assert(reader_values.auto_sync == false)
 
 package.loaded["apps/filemanager/filemanager"] = nil

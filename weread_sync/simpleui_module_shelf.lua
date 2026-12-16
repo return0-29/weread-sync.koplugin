@@ -183,10 +183,10 @@ local function buildWidget(w, ctx)
 
     if state.status == "no_api_key" then
         return Widgets.stamp(Widgets.notice(w, NOTICE_H, {
-            { text = _("尚未设置微信读书 Skill API Key") },
-            { text = _("轻触前往设置"), dim = true },
+            { text = _("尚未连接微信读书") },
+            { text = _("轻触扫码连接"), dim = true },
         }, function()
-            Bridge.call("configureApiKey", { prefer = "fm" })
+            Bridge.call("connectWeRead", { prefer = "fm" })
         end, ctx), sig)
     end
 

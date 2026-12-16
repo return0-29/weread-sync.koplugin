@@ -152,6 +152,7 @@ local host = {
     showBookDetails = function() end,
     syncCurrentBook = function() calls.sync = (calls.sync or 0) + 1 end,
     configureApiKey = function() calls.api_key = (calls.api_key or 0) + 1 end,
+    connectWeRead = function() calls.connect = (calls.connect or 0) + 1 end,
     showWebSessionStatus = function() end,
     showLocalProgress = function() end,
     unbindCurrentBook = function() end,
@@ -171,6 +172,8 @@ qa_by_id["weread_shelf"].execute({})
 assert(calls.shelf_menu == 1)
 qa_by_id["weread_api_key"].execute({})
 assert(calls.api_key == 1)
+qa_by_id["weread_qr_login"].execute({})
+assert(calls.connect == 1, "the scan action must route through the unified connectWeRead entry")
 
 -- Actions that need a document report the reason instead of raising.
 local before = #notifications

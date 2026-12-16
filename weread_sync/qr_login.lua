@@ -232,7 +232,12 @@ function QRLogin:_poll(generation, otp)
             self:_schedule_poll(generation)
             return
         end
-        if data.succeed == true then
+        -- The official front-end tests `if (B.succeed)` (truthy). WeRead's API
+        -- has returned the flag as boolean true, numeric 1, and string "1"
+        -- across endpoints, so accept every equivalent form instead of a
+        -- strict `== true` that would silently keep polling after a success.
+        local succeed = data.succeed
+        if succeed == true or succeed == 1 or succeed == "1" or succeed == "true" then
             self:_complete(data, generation)
             return
         end
@@ -305,8 +310,10 @@ function QRLogin:_complete(result, generation)
         UIManager:close(qr)
         self.programmatic_close = false
     end
-    local vid = tostring(result.webLoginVid or "")
-    local skey = tostring(result.accessToken or "")
+    -- webLoginVid is the documented field on the QR login flow; accept the
+    -- shorter `vid` alias some endpoints return so a rename never blocks login.
+    local vid = tostring(result.webLoginVid or result.vid or "")
+    local skey = tostring(result.accessToken or result.skey or "")
     local refresh = tostring(result.refreshToken or "")
     if vid == "" or skey == "" then
         self:cancel()

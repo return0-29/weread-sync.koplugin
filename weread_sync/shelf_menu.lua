@@ -83,11 +83,9 @@ local function createCard(menu, item, width, height, cover_width, cover_height)
     local text_width = math.max(1, width - 2 * padding)
     local title_height = Screen:scaleBySize(34)
     local author_height = Screen:scaleBySize(20)
-    local category_height = Screen:scaleBySize(16)
     local gap = Screen:scaleBySize(3)
     local top_label = item.is_top and (_("置顶") .. " · ") or ""
     local title_text = top_label .. tostring(item.title or item.book_id or "")
-    local category_text = tostring(item.category or "")
 
     local cover_widget = createCover(item.cover_path, cover_width, cover_height,
         item.cover_loaded or not item.cover_url)
@@ -125,16 +123,6 @@ local function createCard(menu, item, width, height, cover_width, cover_height)
                 max_width = text_width,
                 face = Font:getFace("smallinfofont", 14),
                 alignment = "center",
-            },
-        },
-        CenterContainer:new{
-            dimen = Geom:new{ w = text_width, h = category_height },
-            TextWidget:new{
-                text = category_text,
-                max_width = text_width,
-                face = Font:getFace("smallinfofont", 12),
-                alignment = "center",
-                fgcolor = Blitbuffer.COLOR_DARK_GRAY,
             },
         },
     }
@@ -219,7 +207,7 @@ function ShelfMenu:updateItems(select_number, no_recalculate_dimen)
     local cell_width = math.floor((self.inner_dimen.w - 2 * Size.padding.fullscreen
         - (columns - 1) * Size.span.horizontal_default) / columns)
     local cell_height = math.floor(self.available_height / rows)
-    local text_budget = Screen:scaleBySize(34 + 20 + 16 + 24)
+    local text_budget = Screen:scaleBySize(34 + 20 + 24)
     local cover_height = math.max(Screen:scaleBySize(52),
         math.min(Screen:scaleBySize(140), cell_height - text_budget))
     local cover_width = math.min(cell_width - 2 * Screen:scaleBySize(12),

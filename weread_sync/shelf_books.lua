@@ -87,4 +87,21 @@ function ShelfBooks.decorateLocal(books)
     return books
 end
 
+--- Filters local-shelf books by a keyword (title / author, case-insensitive).
+-- Returns a new list and never mutates the input.
+function ShelfBooks.filterLocal(books, keyword)
+    keyword = tostring(keyword or ""):gsub("^%s+", ""):gsub("%s+$", ""):lower()
+    if keyword == "" then return books end
+    local out = {}
+    for _, book in ipairs(books or {}) do
+        local title = tostring(book.title or ""):lower()
+        local author = tostring((book.binding and book.binding.author) or book.author or ""):lower()
+        if title:find(keyword, 1, true)
+            or (author ~= "" and author:find(keyword, 1, true)) then
+            out[#out + 1] = book
+        end
+    end
+    return out
+end
+
 return ShelfBooks

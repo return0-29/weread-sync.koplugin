@@ -128,5 +128,31 @@ assert(c.cover_url == "https://c/t9_CLOUD2.jpg")
 assert(c.cover_path == nil)
 assert(c.cover_loaded == false, "有封面 URL 但无缓存文件时仍在加载中")
 
+-- ── 本地书架搜索过滤（书名 / 作者，大小写不敏感）────────────────────────
+-- 按书名子串匹配到一本。
+local by_title = ShelfBooks.filterLocal(locals, "关联书B")
+assert(#by_title == 1 and by_title[1].file_path == "/b.epub")
+
+-- 按作者匹配可命中多本（作者B、作者C 都含「作者」）。
+local by_author = ShelfBooks.filterLocal(locals, "作者")
+assert(#by_author == 2)
+assert(by_author[1].file_path == "/c.epub" and by_author[2].file_path == "/b.epub")
+
+local by_unbound = ShelfBooks.filterLocal(locals, "未关联")
+assert(#by_unbound == 1 and by_unbound[1].file_path == "/a.epub")
+
+assert(#ShelfBooks.filterLocal(locals, "不存在") == 0)
+
+-- 空关键词原样返回（不复制、不过滤）。
+assert(ShelfBooks.filterLocal(locals, "") == locals)
+assert(ShelfBooks.filterLocal(locals, "  ") == locals)
+
+-- 大小写不敏感。
+local en = ShelfBooks.filterLocal({
+    { title = "The Three-Body Problem", binding = { author = "Cixin Liu" } },
+    { title = "活着", binding = { author = "余华" } },
+}, "three-body")
+assert(#en == 1 and en[1].title == "The Three-Body Problem")
+
 restore()
 print("shelf_books_spec: OK")

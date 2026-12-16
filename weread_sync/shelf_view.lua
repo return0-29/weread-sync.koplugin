@@ -1,8 +1,9 @@
--- 书架视图：双标签页（本地书架 / 微信读书书架）+ 搜索。
+-- 书架视图：双标签页（本地书架 / 微信读书书架），搜索融入各自书架。
 --
--- 本地书架列出 KOReader 阅读历史里的本地书，按「已关联 / 未关联」分组；
--- 微信读书书架用封面网格展示云端书（仅展示，已关联的带角标）；
--- 搜索走官方 Skills 接口 /store/search。
+-- 本地书架列出 KOReader 阅读历史里的本地书，用封面网格展示，
+-- 顶部搜索框按书名/作者本地过滤（不发网络请求）；
+-- 微信读书书架用封面网格展示云端书（仅展示，已关联的带角标），
+-- 顶部搜索框走官方 Skills 接口 /store/search 搜索书城。
 --
 -- 所有业务动作（详情、关联、同步）都回传给 host（WeReadSync 实例），
 -- 本视图只负责组织数据与渲染，不复制业务逻辑。
@@ -34,7 +35,7 @@ local CoverCache = require("weread_sync/cover_cache")
 
 local ShelfView = WidgetContainer:extend{
     name = "weread_sync_shelf",
-    tab = "local", -- "local" | "cloud" | "search"
+    tab = "local", -- "local" | "cloud"
 }
 
 local TAB_HEIGHT = function() return Screen:scaleBySize(44) end
@@ -64,6 +65,9 @@ function ShelfView:init()
     self.cloud_books = nil
     self.cloud_error = nil
     self.cloud_busy = nil
+    self.local_keyword = nil
+    self.cloud_keyword = nil
+    self.cloud_search_results = nil
 
     local screen_w = Screen:getWidth()
     local screen_h = Screen:getHeight()
@@ -84,6 +88,7 @@ function ShelfView:init()
 
     self[1] = VerticalGroup:new{
         self:buildTabBar(),
+        self:buildSearchBar(),
         self.menu,
     }
 
@@ -109,16 +114,15 @@ end
 -- ---------------------------------------------------------------------------
 local function tabLabel(tab)
     if tab == "local" then return _("本地书架") end
-    if tab == "cloud" then return _("微信读书书架") end
-    return _("搜索")
+    return _("微信读书书架")
 end
 
 function ShelfView:buildTabBar()
     local screen_w = Screen:getWidth()
     local tab_h = TAB_HEIGHT()
-    local tab_w = math.floor(screen_w / 3)
+    local tab_w = math.floor(screen_w / 2)
     local group = HorizontalGroup:new{}
-    local tabs = { "local", "cloud", "search" }
+    local tabs = { "local", "cloud" }
     for _, tab in ipairs(tabs) do
         local active = self.tab == tab
         group[#group + 1] = Button:new{
@@ -140,10 +144,11 @@ function ShelfView:buildTabBar()
     }
 end
 
-function ShelfView:refreshTabBar()
-    -- 重建整个视图的顶部 tab 栏。简单起见，替换 self[1] 的 tab 栏。
+function ShelfView:rebuildTopBar()
+    -- 重建顶部区域（tab 栏 + 搜索条）。简单起见，替换 self[1]。
     local group = VerticalGroup:new{
         self:buildTabBar(),
+        self:buildSearchBar(),
         self.menu,
     }
     self[1] = group
@@ -159,14 +164,19 @@ function ShelfView:switchTab(tab)
     if tab == "local" then
         self.menu.title = _("本地书架")
         self:showLocalShelf()
-    elseif tab == "cloud" then
-        self.menu.title = _("微信读书书架")
-        self:showCloudShelf()
     else
-        self.menu.title = _("搜索书籍")
-        self:startSearch()
+        self.menu.title = _("微信读书书架")
+        if self.cloud_keyword then
+            if self.cloud_search_results then
+                self:renderSearchResults(self.cloud_keyword, self.cloud_search_results)
+            else
+                self:runCloudSearch(self.cloud_keyword)
+            end
+        else
+            self:showCloudShelf()
+        end
     end
-    self:refreshTabBar()
+    self:rebuildTopBar()
 end
 
 -- ---------------------------------------------------------------------------
@@ -178,6 +188,15 @@ function ShelfView:showLocalShelf()
         self.menu:showList({
             { text = _("还没有本地阅读记录"), select_enabled = false, dim = true },
             { text = _("在 KOReader 中打开任意书籍后，它会出现在这里"), select_enabled = false, dim = true },
+        })
+        return
+    end
+    -- 顶部搜索框只过滤本地书（书名/作者），不发网络请求。
+    books = ShelfBooks.filterLocal(books, self.local_keyword)
+    if #books == 0 then
+        self.menu:showList({
+            { text = string.format(_("没有找到与「%s」匹配的本地书"), tostring(self.local_keyword or "")), select_enabled = false, dim = true },
+            { text = _("轻触上方搜索框可清除关键词"), select_enabled = false, dim = true },
         })
         return
     end
@@ -305,24 +324,65 @@ function ShelfView:requestCovers(books, tab, limit)
 end
 
 -- ---------------------------------------------------------------------------
--- 搜索（官方 Skills 接口）
+-- 搜索条（融入各自书架）
 -- ---------------------------------------------------------------------------
-function ShelfView:startSearch()
-    self.menu:showList({
-        { text = _("输入书名或作者，搜索微信读书书城"), select_enabled = false, dim = true },
-        {
-            text = _("轻触开始搜索"),
-            callback = function() self:showSearchInput() end,
-        },
-    })
-    self:showSearchInput()
+function ShelfView:buildSearchBar()
+    local screen_w = Screen:getWidth()
+    local bar_h = Screen:scaleBySize(40)
+    local keyword = self.tab == "local" and self.local_keyword or self.cloud_keyword
+    local placeholder = self.tab == "local" and _("搜索本地书架") or _("搜索微信读书书架")
+    local text
+    if keyword and keyword ~= "" then
+        text = string.format(_("搜索：%s（轻触清除）"), keyword)
+    else
+        text = placeholder
+    end
+    local bar = Button:new{
+        text = text,
+        width = screen_w,
+        height = bar_h,
+        bordersize = 0,
+        margin = 0,
+        show_parent = self,
+        callback = function() self:onSearchBarTap() end,
+    }
+    return FrameContainer:new{
+        dimen = Geom:new{ w = screen_w, h = bar_h },
+        padding = 0,
+        bordersize = 0,
+        background = Blitbuffer.COLOR_LIGHT_GRAY,
+        bar,
+    }
+end
+
+function ShelfView:onSearchBarTap()
+    if self.tab == "local" then
+        if self.local_keyword and self.local_keyword ~= "" then
+            self.local_keyword = nil
+            self:showLocalShelf()
+            self:rebuildTopBar()
+        else
+            self:showSearchInput()
+        end
+    else
+        if self.cloud_keyword and self.cloud_keyword ~= "" then
+            self.cloud_keyword = nil
+            self.cloud_search_results = nil
+            self:showCloudShelf()
+            self:rebuildTopBar()
+        else
+            self:showSearchInput()
+        end
+    end
 end
 
 function ShelfView:showSearchInput()
+    local title = self.tab == "local" and _("搜索本地书架") or _("搜索微信读书书架")
+    local hint = self.tab == "local" and _("输入书名或作者（仅本地）") or _("输入书名或作者")
     local dialog
     dialog = InputDialog:new{
-        title = _("搜索微信读书书城"),
-        input_hint = _("输入书名或作者"),
+        title = title,
+        input_hint = hint,
         buttons = {
             {
                 {
@@ -346,28 +406,38 @@ end
 function ShelfView:runSearch(keyword)
     keyword = tostring(keyword or ""):gsub("^%s+", ""):gsub("%s+$", "")
     if keyword == "" then
-        self.menu:showList({
-            { text = _("请输入要搜索的书名或作者"), select_enabled = false, dim = true },
-        })
+        self:callHost("showInfo", _("请输入要搜索的书名或作者"))
         return
     end
+    if self.tab == "local" then
+        self.local_keyword = keyword
+        self:showLocalShelf()
+    else
+        self.cloud_keyword = keyword
+        self:runCloudSearch(keyword)
+    end
+    self:rebuildTopBar()
+end
+
+function ShelfView:runCloudSearch(keyword)
     self.menu:showList({
         { text = string.format(_("正在搜索「%s」……"), keyword), select_enabled = false, dim = true },
     })
-
     local started, start_err = pcall(self.api.searchBooksAsync, self.api, keyword, {}, function(result, err)
-        if self.closed then return end
+        if self.closed or self.tab ~= "cloud" then return end
         if not result then
+            self.cloud_search_results = nil
             self.menu:showList({
                 { text = _("搜索服务暂时不可用"), select_enabled = false },
                 { text = tostring(err or ""), select_enabled = false, dim = true },
             })
             return
         end
-        self:renderSearchResults(keyword, result.books or {})
+        self.cloud_search_results = result.books or {}
+        self:renderSearchResults(keyword, self.cloud_search_results)
     end)
     if not started then
-        logger.warn("weread_sync: shelf view search failed to start", tostring(start_err))
+        logger.warn("weread_sync: shelf view cloud search failed to start", tostring(start_err))
     end
 end
 
@@ -375,7 +445,7 @@ function ShelfView:renderSearchResults(keyword, books)
     if #books == 0 then
         self.menu:showList({
             { text = string.format(_("没有找到与「%s」相关的结果"), keyword), select_enabled = false, dim = true },
-            { text = _("轻触重新搜索"), callback = function() self:startSearch() end },
+            { text = _("轻触上方搜索框可清除关键词"), select_enabled = false, dim = true },
         })
         return
     end

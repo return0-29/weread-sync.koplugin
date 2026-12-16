@@ -174,57 +174,20 @@ end
 -- ---------------------------------------------------------------------------
 function ShelfView:showLocalShelf()
     local books = LocalShelf.enumerate(self.settings)
-    local linked, unlinked = LocalShelf.group(books)
-    local items = {}
-
     if #books == 0 then
-        items[#items + 1] = {
-            text = _("还没有本地阅读记录"),
-            select_enabled = false,
-            dim = true,
-        }
-        items[#items + 1] = {
-            text = _("在 KOReader 中打开任意书籍后，它会出现在这里"),
-            select_enabled = false,
-            dim = true,
-        }
-        self.menu:showList(items)
+        self.menu:showList({
+            { text = _("还没有本地阅读记录"), select_enabled = false, dim = true },
+            { text = _("在 KOReader 中打开任意书籍后，它会出现在这里"), select_enabled = false, dim = true },
+        })
         return
     end
-
-    if #linked > 0 then
-        items[#items + 1] = {
-            text = string.format(_("已关联 · 可同步（%d）"), #linked),
-            bold = true,
-            select_enabled = false,
-        }
-        for _, book in ipairs(linked) do
-            items[#items + 1] = self:localBookItem(book)
-        end
-    end
-    if #unlinked > 0 then
-        items[#items + 1] = {
-            text = string.format(_("未关联（%d）"), #unlinked),
-            bold = true,
-            select_enabled = false,
-        }
-        for _, book in ipairs(unlinked) do
-            items[#items + 1] = self:localBookItem(book)
-        end
-    end
-
-    self.menu:showList(items)
-end
-
-function ShelfView:localBookItem(book)
-    return {
-        text = book.title,
-        mandatory = book.linked and _("已关联") or _("未关联"),
-        dim = not book.linked,
-        callback = function()
-            self:openLocalBook(book)
-        end,
-    }
+    -- 本地书架同样用封面网格展示；已关联的书复用云端封面缓存
+    --（同一 book_id 只存一份缩略图，本地与云端共用）。
+    ShelfBooks.decorateLocal(books)
+    self.menu:showGrid(books, function(menu, book)
+        self:openLocalBook(book)
+    end)
+    self:requestCovers(books, "local")
 end
 
 function ShelfView:openLocalBook(book)
@@ -313,15 +276,15 @@ function ShelfView:renderCloudShelf(shelf)
     self.menu:showGrid(books, function(menu, book)
         self:openCloudBook(book)
     end)
-    self:requestCloudCovers(books)
+    self:requestCovers(books, "cloud", math.min(#books, 24))
 end
 
 function ShelfView:openCloudBook(book)
     self:callHost("showBookDetails", book)
 end
 
-function ShelfView:requestCloudCovers(books)
-    local records = ShelfBooks.missingCoverRecords(books, 1, math.min(#books, 24))
+function ShelfView:requestCovers(books, tab, limit)
+    local records = ShelfBooks.missingCoverRecords(books, 1, limit or #books)
     if #records == 0 then return end
     local by_id = {}
     for _, book in ipairs(books) do by_id[tostring(book.book_id)] = book end
@@ -334,7 +297,7 @@ function ShelfView:requestCloudCovers(books)
                 book.cover_path = paths and paths[tostring(record.book_id)] or book.cover_path
             end
         end
-        if self.tab == "cloud" then self.menu:updateItems() end
+        if self.tab == tab then self.menu:updateItems() end
     end)
     if not started then
         logger.warn("weread_sync: shelf view cover download failed to start", tostring(start_err))

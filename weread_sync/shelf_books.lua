@@ -57,4 +57,34 @@ function ShelfBooks.missingCoverRecords(books, first, last)
     return records
 end
 
+--- Decorates local-shelf books for the cover grid.
+-- Local books reuse the cloud cover cache keyed by book_id, so a book present
+-- both locally and in the cloud shares a single cached thumbnail. Unbound
+-- books carry no cover URL and render a placeholder. Orders bound books
+-- first, then by most recently read.
+function ShelfBooks.decorateLocal(books)
+    books = type(books) == "table" and books or {}
+    for _, book in ipairs(books) do
+        book.is_top = false
+        book.category = ""
+        if book.linked and book.binding then
+            book.author = tostring(book.binding.author or "")
+            book.cover_url = Protocol.normalize_cover_url(book.binding.cover)
+            local cache_ok, path = pcall(CoverCache.getCachedPath, CoverCache, book.book_id)
+            if cache_ok then book.cover_path = path end
+            book.cover_loaded = book.cover_path ~= nil or not book.cover_url
+        else
+            book.author = ""
+            book.cover_url = nil
+            book.cover_path = nil
+            book.cover_loaded = true -- no cloud cover: settle to a placeholder
+        end
+    end
+    table.sort(books, function(a, b)
+        if a.linked ~= b.linked then return a.linked end
+        return (a.last_read_time or 0) > (b.last_read_time or 0)
+    end)
+    return books
+end
+
 return ShelfBooks

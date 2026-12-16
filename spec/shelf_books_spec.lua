@@ -91,5 +91,42 @@ ShelfBooks.refreshCoverPaths(books)
 assert(by_id.B1.cover_path == "/cache/B1.jpg")
 assert(by_id.B1.cover_loaded == true)
 
+-- ── Local shelf decoration for the cover grid ──────────────────────────────
+-- A book present both locally and in the cloud shares the same book_id-keyed
+-- thumbnail cache, so only one copy of the thumbnail is ever stored.
+cached["CLOUD1"] = "/cache/CLOUD1.jpg"
+local locals = ShelfBooks.decorateLocal{
+    { file_path = "/a.epub", title = "未关联书", linked = false, book_id = nil, last_read_time = 50 },
+    { file_path = "/b.epub", title = "关联书B", linked = true, book_id = "CLOUD1", last_read_time = 100,
+      binding = { book_id = "CLOUD1", title = "关联书B", author = "作者B",
+        cover = "https://c/t5_CLOUD1.jpg" } },
+    { file_path = "/c.epub", title = "关联书C", linked = true, book_id = "CLOUD2", last_read_time = 200,
+      binding = { book_id = "CLOUD2", title = "关联书C", author = "作者C",
+        cover = "https://c/s_CLOUD2.jpg" } },
+}
+
+-- 排序：已关联在前，组内按最近阅读时间降序。
+assert(locals[1].file_path == "/c.epub")
+assert(locals[2].file_path == "/b.epub")
+assert(locals[3].file_path == "/a.epub")
+
+local a = locals[3]
+assert(a.linked == false)
+assert(a.cover_url == nil)
+assert(a.cover_path == nil)
+assert(a.cover_loaded == true, "未关联书直接显示占位封面")
+
+local b = locals[2]
+assert(b.author == "作者B")
+assert(b.cover_url == "https://c/t9_CLOUD1.jpg")
+assert(b.cover_path == "/cache/CLOUD1.jpg", "关联书复用 book_id 键的封面缓存")
+assert(b.cover_loaded == true)
+
+local c = locals[1]
+assert(c.author == "作者C")
+assert(c.cover_url == "https://c/t9_CLOUD2.jpg")
+assert(c.cover_path == nil)
+assert(c.cover_loaded == false, "有封面 URL 但无缓存文件时仍在加载中")
+
 restore()
 print("shelf_books_spec: OK")

@@ -73,7 +73,20 @@ function Client:request(url, options)
     for key, value in pairs(options.headers or {}) do headers[key] = value end
 
     local timeout = tonumber(options.timeout) or self.timeout
-    socketutil:set_timeout(timeout, timeout)
+    -- socketutil:set_timeout(block, total). The second argument is a *total*
+    -- timeout enforced by the custom sink once the first chunk arrives: for a
+    -- long-poll call (the QR login getLoginInfo the official page keeps open
+    -- for up to 60 s) the user may take longer than `timeout` to scan and
+    -- confirm, and the success response would then be discarded by the sink
+    -- (SINK_TIMEOUT_CODE). The server never re-sends that confirmation, so the
+    -- login silently stalls after a successful scan. Disable the total timeout
+    -- for long-poll calls; the per-receive block timeout still bounds a stuck
+    -- connection.
+    if options.long_poll then
+        socketutil:set_timeout(timeout, -1)
+    else
+        socketutil:set_timeout(timeout, timeout)
+    end
     local ok, success, code, response_headers, status = pcall(http.request, {
         url = url,
         method = options.method or (body and "POST" or "GET"),

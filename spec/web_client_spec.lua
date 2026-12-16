@@ -30,9 +30,12 @@ package.preload["socket.http"] = function()
     }
 end
 
+local set_timeout_calls = {}
 package.preload["socketutil"] = function()
     return {
-        set_timeout = function() end,
+        set_timeout = function(_, block, total)
+            set_timeout_calls[#set_timeout_calls + 1] = { block = block, total = total }
+        end,
         reset_timeout = function() end,
         table_sink = function(target)
             return function(chunk)
@@ -106,5 +109,26 @@ failed_client:renewCookieAsync(function(ok, err)
 end)
 assert(failed_ok == nil and failed_err == "cookie_renewal_rejected")
 assert(failed_settings.cookies.wr_skey == "oldSessionToken123")
+
+-- Long-poll requests must disable the *total* timeout: otherwise a late scan
+-- confirmation (longer than the block timeout) would be dropped by the sink.
+set_timeout_calls = {}
+http_responses = {{
+    body = '{"succeed":true}',
+}}
+local lp_client = WebClient:new(make_settings(), { timeout = 8 })
+local lp_body, lp_err
+lp_client:requestAsync("https://weread.qq.com/api/auth/getLoginInfo?uid=x", {
+    timeout = 60,
+    long_poll = true,
+}, function(body, err)
+    lp_body, lp_err = body, err
+end)
+assert(lp_body == '{"succeed":true}', tostring(lp_err))
+assert(#set_timeout_calls >= 1, "expected set_timeout to be called")
+local last = set_timeout_calls[#set_timeout_calls]
+assert(last.block == 60 and last.total == -1,
+    string.format("long-poll expected set_timeout(60, -1), got block=%s total=%s",
+        tostring(last.block), tostring(last.total)))
 
 print("web_client_spec: OK")

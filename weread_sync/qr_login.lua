@@ -220,11 +220,16 @@ function QRLogin:_poll(generation, otp)
     -- confirms the scan. Polling it with a short timeout misses the result (or
     -- forces the user to re-scan), which surfaces as "nothing happens after
     -- scanning". Match the official behaviour with a long timeout.
+    --
+    -- long_poll disables the transport's *total* timeout: if the user takes
+    -- longer than the block timeout to scan and confirm, the success response
+    -- must still be delivered instead of being dropped by the sink.
     self:_request_json(url, {
         method = "GET",
         referer = SKILLS_PAGE,
         accept = "application/json, text/plain, */*",
-        timeout = 55,
+        timeout = 60,
+        long_poll = true,
     }, generation, function(data, err)
         self.busy = false
         if generation ~= self.generation then return end

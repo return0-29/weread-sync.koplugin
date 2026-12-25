@@ -1,9 +1,7 @@
--- Cover-grid bookshelf built on KOReader's Menu paging and focus management.
--- Supports two render modes:
---   * "grid" (cloud shelf): a cover grid, with an "已关联" badge on books that
---     are bound to a local file.
---   * "list" (local shelf / search results): the native Menu list rendering,
---     the caller supplies fully formed Menu items (text/mandatory/dim/callback).
+-- Adaptive poster-wall bookshelf (ddys-inspired minimalist E-ink layout)
+-- built on KOReader's Menu paging and focus management.
+-- Automatically computes optimal (columns, rows), full-column cover dimensions,
+-- uniform gutters, and proportional font sizes for any Kindle size / orientation.
 local Blitbuffer = require("ffi/blitbuffer")
 local Button = require("ui/widget/button")
 local CenterContainer = require("ui/widget/container/centercontainer")
@@ -32,103 +30,167 @@ local ShelfMenu = Menu:extend{
     view_mode = "grid", -- "grid" | "list"
 }
 
-local function createCover(path, width, height, loaded)
-    if path then
+local function clamp(v, lo, hi)
+    return math.max(lo, math.min(hi, v))
+end
+
+local function is_valid_image_file(path)
+    if type(path) ~= "string" or path == "" then return false end
+    local ok, valid = pcall(function()
+        local f = io.open(path, "rb")
+        if not f then return false end
+        local head = f:read(16) or ""
+        local size = f:seek("end") or 0
+        f:close()
+        if size < 32 or #head < 12 then return false end
+        if head:sub(1, 3) == "\255\216\255" then return true end
+        if head:sub(1, 8) == "\137PNG\r\n\26\n" then return true end
+        if head:sub(1, 4) == "GIF8" then return true end
+        if head:sub(1, 4) == "RIFF" and head:sub(9, 12) == "WEBP" then return true end
+        return false
+    end)
+    return ok and valid == true
+end
+
+local function createCover(path, width, height, loaded, title, title_font_size)
+    local border = Size.border.thin or 1
+    local inner_w = math.max(1, width - 2 * border)
+    local inner_h = math.max(1, height - 2 * border)
+    local inner
+    if is_valid_image_file(path) then
         local ok, widget = pcall(function()
             return ImageWidget:new{
                 file = path,
-                width = width,
-                height = height,
+                width = inner_w,
+                height = inner_h,
                 scale_factor = 0,
                 original_in_nightmode = false,
             }
         end)
-        if ok then return widget end
+        if ok and widget then
+            inner = widget
+        end
+    end
+    if not inner then
+        local placeholder_text = tostring(title or "")
+        if placeholder_text == "" then
+            placeholder_text = loaded and _("暂无封面") or _("加载中…")
+        end
+        local pad = Screen:scaleBySize(10)
+        inner = FrameContainer:new{
+            dimen = Geom:new{ w = inner_w, h = inner_h },
+            padding = pad,
+            bordersize = 0,
+            background = Blitbuffer.COLOR_WHITE,
+            CenterContainer:new{
+                dimen = Geom:new{ w = math.max(1, inner_w - 2 * pad), h = math.max(1, inner_h - 2 * pad) },
+                TextBoxWidget:new{
+                    text = placeholder_text,
+                    width = math.max(1, inner_w - 2 * pad),
+                    height = math.max(1, inner_h - 2 * pad),
+                    face = Font:getFace("infofont", title_font_size or 13),
+                    fgcolor = Blitbuffer.COLOR_DARK_GRAY,
+                    alignment = "center",
+                    height_adjust = true,
+                    height_overflow_show_ellipsis = true,
+                },
+            },
+        }
     end
     return FrameContainer:new{
         dimen = Geom:new{ w = width, h = height },
         padding = 0,
-        bordersize = Size.border.default,
-        background = Blitbuffer.COLOR_LIGHT_GRAY,
-        CenterContainer:new{
-            dimen = Geom:new{ w = width, h = height },
-            TextWidget:new{
-                text = loaded and _("封面暂不可用") or _("封面加载中"),
-                face = Font:getFace("smallinfofont", 16),
-                max_width = width - 8,
-                alignment = "center",
-            },
-        },
+        margin = 0,
+        bordersize = border,
+        color = Blitbuffer.COLOR_LIGHT_GRAY,
+        background = Blitbuffer.COLOR_WHITE,
+        inner,
     }
 end
 
-local function createBadge(text)
+local function createBadge(text, align, bg_color, fg_color)
     return FrameContainer:new{
-        overlap_align = "right",
+        overlap_align = align or "right",
         padding = Screen:scaleBySize(3),
         padding_h = Screen:scaleBySize(6),
         margin = 0,
         bordersize = 0,
-        background = Blitbuffer.COLOR_BLACK,
+        background = bg_color or Blitbuffer.COLOR_BLACK,
         TextWidget:new{
             text = text,
-            face = Font:getFace("xx_smallinfofont", 12),
-            fgcolor = Blitbuffer.COLOR_WHITE,
+            face = Font:getFace("xx_smallinfofont", 10),
+            fgcolor = fg_color or Blitbuffer.COLOR_WHITE,
         },
     }
 end
 
-local function createCard(menu, item, width, height, cover_width, cover_height)
-    local padding = Screen:scaleBySize(4)
-    local text_width = math.max(1, width - 2 * padding)
-    local title_height = Screen:scaleBySize(34)
-    local author_height = Screen:scaleBySize(20)
-    local gap = Screen:scaleBySize(3)
-    local top_label = item.is_top and (_("置顶") .. " · ") or ""
-    local title_text = top_label .. tostring(item.title or item.book_id or "")
+local function buildSubtitle(item)
+    local author = tostring(item.author or "")
+    if author ~= "" then return author end
+    if item.linked then return _("已关联") end
+    return _("未关联")
+end
 
-    local cover_widget = createCover(item.cover_path, cover_width, cover_height,
-        item.cover_loaded or not item.cover_url)
-    if item.linked then
-        cover_widget = OverlapGroup:new{
-            dimen = Geom:new{ w = cover_width, h = cover_height },
+local function createCard(menu, item, metrics)
+    local width = metrics.cell_w
+    local height = metrics.card_h
+    local cover_w = metrics.cover_w
+    local cover_h = metrics.cover_h
+    local title_h = metrics.title_h
+    local sub_h = metrics.sub_h
+    local gap = metrics.gap
+    local title_font = metrics.title_font
+    local sub_font = metrics.sub_font
+
+    local title_text = tostring(item.title or item.book_id or "")
+    local subtitle_text = buildSubtitle(item)
+
+    local cover_widget = createCover(
+        item.cover_path,
+        cover_w,
+        cover_h,
+        item.cover_loaded or not item.cover_url,
+        title_text,
+        title_font
+    )
+    if item.linked or item.is_top then
+        local layers = {
+            dimen = Geom:new{ w = cover_w, h = cover_h },
             cover_widget,
-            createBadge(_("已关联")),
         }
+        if item.is_top then
+            layers[#layers + 1] = createBadge(_("置顶"), "left", Blitbuffer.COLOR_DARK_GRAY, Blitbuffer.COLOR_WHITE)
+        end
+        if item.linked then
+            layers[#layers + 1] = createBadge(_("已关联"), "right", Blitbuffer.COLOR_BLACK, Blitbuffer.COLOR_WHITE)
+        end
+        cover_widget = OverlapGroup:new(layers)
     end
 
     local content = VerticalGroup:new{
-        CenterContainer:new{
-            dimen = Geom:new{ w = text_width, h = cover_height },
-            cover_widget,
-        },
+        align = "left",
+        cover_widget,
         VerticalSpan:new{ width = gap },
-        CenterContainer:new{
-            dimen = Geom:new{ w = text_width, h = title_height },
-            TextBoxWidget:new{
-                text = title_text,
-                width = text_width,
-                height = title_height,
-                face = Font:getFace("infofont", 18),
-                bold = true,
-                alignment = "center",
-                height_adjust = true,
-                height_overflow_show_ellipsis = true,
-            },
+        TextBoxWidget:new{
+            text = title_text,
+            width = cover_w,
+            height = title_h,
+            face = Font:getFace("infofont", title_font),
+            bold = true,
+            fgcolor = Blitbuffer.COLOR_BLACK,
+            alignment = "left",
+            height_adjust = true,
+            height_overflow_show_ellipsis = true,
         },
-        CenterContainer:new{
-            dimen = Geom:new{ w = text_width, h = author_height },
-            TextWidget:new{
-                text = tostring(item.author or ""),
-                max_width = text_width,
-                face = Font:getFace("smallinfofont", 14),
-                alignment = "center",
-            },
+        TextWidget:new{
+            text = subtitle_text,
+            max_width = cover_w,
+            face = Font:getFace("xx_smallinfofont", sub_font),
+            fgcolor = Blitbuffer.COLOR_DARK_GRAY,
+            alignment = "left",
         },
     }
 
-    -- Use Button for KOReader's well-tested tap, focus, and D-pad behavior,
-    -- replacing only its tiny icon with the visual book card.
     local card = Button:new{
         icon = "notice-info",
         icon_width = 1,
@@ -141,50 +203,143 @@ local function createCard(menu, item, width, height, cover_width, cover_height)
         padding_v = 0,
         margin = 0,
         show_parent = menu.show_parent,
-        callback = function() menu:onMenuSelect(item) end,
+        callback = function()
+            if type(menu.onMenuSelect) == "function" then
+                menu:onMenuSelect(item)
+            end
+        end,
     }
-    if card.label_widget then card.label_widget:free(true) end
-    card.label_widget = FrameContainer:new{
+
+    local visual = FrameContainer:new{
         dimen = Geom:new{ w = width, h = height },
-        padding = padding,
-        bordersize = Size.border.default,
+        padding = 0,
+        margin = 0,
+        bordersize = 0,
         background = Blitbuffer.COLOR_WHITE,
         show_parent = menu.show_parent,
         content,
     }
-    card.label_container[1] = card.label_widget
-    card.label_widget.parent = card.label_container
+    if card.label_widget and type(card.label_widget.free) == "function" then
+        pcall(card.label_widget.free, card.label_widget, true)
+    end
+    card.label_widget = visual
+    if type(card.label_container) == "table" then
+        card.label_container[1] = visual
+        visual.parent = card.label_container
+    end
     return card
 end
 
--- 依据屏幕可用宽高自适应网格行列数，使不同尺寸/比例的 Kindle 都能铺满
--- 且不裁切：以缩放后的目标卡片尺寸反推行列，再收敛到合理区间。
--- 典型 6 英寸（约 600x800）仍得到约 3 列 x 4 行，与既有观感一致。
-function ShelfMenu:_computeGridDim()
-    local Screen = require("device").screen
-    local sw = self.width or Screen:getWidth()
-    -- 优先用实际分配给网格的高度（已扣掉 tab 栏与搜索条），更贴合可用空间。
-    local sh = self.height or Screen:getHeight()
-    local target_w = Screen:scaleBySize(175) -- 期望单格宽度
-    local target_h = Screen:scaleBySize(170) -- 期望单格高度（含书名/作者）
-    local columns = math.floor(sw / target_w)
-    local rows = math.floor(sh / target_h)
-    columns = math.max(2, math.min(5, columns))
-    rows = math.max(2, math.min(6, rows))
-    return columns, rows
+-- Dynamically choose the best (columns, rows) poster-wall geometry
+-- for any Kindle screen size, DPI, and orientation.
+local function computeAdaptiveGrid(inner_w, avail_h)
+    local scale = math.max(0.5, (Screen:scaleBySize(100) or 100) / 100)
+    local candidates = (inner_w > avail_h) and { 4, 5, 6 } or { 3, 4 }
+    local cover_ratio = 1.38
+    local best
+
+    for _, cols in ipairs(candidates) do
+        local outer_pad = math.max(8, math.floor(inner_w * 0.025))
+        local col_gap = math.max(8, math.floor(inner_w * 0.025))
+        local row_gap = math.max(8, math.floor(col_gap * 1.15))
+        local top_pad = math.max(6, math.floor(row_gap * 0.6))
+        local bottom_pad = math.max(8, math.floor(row_gap * 0.7))
+        local cell_w = math.floor((inner_w - 2 * outer_pad - (cols - 1) * col_gap) / cols)
+
+        if cell_w >= Screen:scaleBySize(56) then
+            local logical_w = cell_w / scale
+            local cover_w = cell_w
+            local cover_h = math.floor(cover_w * cover_ratio)
+            local title_font = clamp(math.floor(logical_w / 13.5 + 0.5), 12, 16)
+            local sub_font = clamp(math.floor(logical_w / 16.5 + 0.5), 10, 13)
+            local gap = math.max(3, math.floor(Screen:scaleBySize(4)))
+            local title_h = math.max(Screen:scaleBySize(26), math.floor(Screen:scaleBySize(title_font * 2.55)))
+            local sub_h = math.max(Screen:scaleBySize(14), math.floor(Screen:scaleBySize(sub_font * 1.35)))
+            local card_h = cover_h + gap + title_h + sub_h
+            local rows = math.floor((avail_h - top_pad - bottom_pad + row_gap) / (card_h + row_gap))
+
+            if rows >= 1 then
+                local poster_util = (cols * rows * cover_w * cover_h) / (inner_w * avail_h)
+                local score = poster_util
+                if rows >= 2 then score = score + 0.15 end
+                if logical_w < 120 then score = score - 0.15 end
+                if not best or score > best.score then
+                    best = {
+                        columns = cols,
+                        rows = rows,
+                        outer_pad = outer_pad,
+                        col_gap = col_gap,
+                        row_gap = row_gap,
+                        top_pad = top_pad,
+                        bottom_pad = bottom_pad,
+                        cell_w = cell_w,
+                        cover_w = cover_w,
+                        cover_h = cover_h,
+                        title_font = title_font,
+                        sub_font = sub_font,
+                        gap = gap,
+                        title_h = title_h,
+                        sub_h = sub_h,
+                        card_h = card_h,
+                        score = score,
+                    }
+                end
+            end
+        end
+    end
+
+    -- Fallback for extremely small/unusual viewports.
+    if not best then
+        local cols, rows = 3, 2
+        local outer_pad = Screen:scaleBySize(8)
+        local col_gap = Screen:scaleBySize(8)
+        local row_gap = Screen:scaleBySize(8)
+        local top_pad = Screen:scaleBySize(6)
+        local bottom_pad = Screen:scaleBySize(8)
+        local cell_w = math.max(Screen:scaleBySize(56),
+            math.floor((inner_w - 2 * outer_pad - (cols - 1) * col_gap) / cols))
+        local title_font, sub_font = 12, 10
+        local gap = Screen:scaleBySize(3)
+        local title_h = Screen:scaleBySize(30)
+        local sub_h = Screen:scaleBySize(14)
+        local max_cover_h = math.max(Screen:scaleBySize(56),
+            math.floor((avail_h - top_pad - bottom_pad - row_gap) / rows) - gap - title_h - sub_h)
+        local cover_h = math.min(max_cover_h, math.floor(cell_w * cover_ratio))
+        local cover_w = math.max(Screen:scaleBySize(48), math.min(cell_w, math.floor(cover_h / cover_ratio)))
+        best = {
+            columns = cols,
+            rows = rows,
+            outer_pad = outer_pad,
+            col_gap = col_gap,
+            row_gap = row_gap,
+            top_pad = top_pad,
+            bottom_pad = bottom_pad,
+            cell_w = cell_w,
+            cover_w = cover_w,
+            cover_h = cover_h,
+            title_font = title_font,
+            sub_font = sub_font,
+            gap = gap,
+            title_h = title_h,
+            sub_h = sub_h,
+            card_h = cover_h + gap + title_h + sub_h,
+        }
+    end
+    return best
 end
 
 function ShelfMenu:init()
-    self.grid_columns, self.grid_rows = self:_computeGridDim()
+    self.grid_columns = 3
+    self.grid_rows = 2
     self.grid_page_size = self.grid_columns * self.grid_rows
     self.items_per_page = self.grid_page_size
     self.items_per_page_default = self.grid_page_size
-    self.items_font_size = 20
+    self.items_font_size = 16
     self.view_mode = "grid"
     Menu.init(self)
 end
 
---- Renders a cover grid of cloud books. on_select(menu, book) handles taps.
+--- Renders a cover grid of books. on_select(menu, book) handles taps.
 function ShelfMenu:showGrid(books, on_select)
     self.view_mode = "grid"
     self.item_table = books or {}
@@ -193,8 +348,7 @@ function ShelfMenu:showGrid(books, on_select)
     self:updateItems()
 end
 
---- Renders a native Menu list. items are fully formed Menu entries
--- ({ text, mandatory, dim, bold, callback, ... }).
+--- Renders a native Menu list. items are fully formed Menu entries.
 function ShelfMenu:showList(items)
     self.view_mode = "list"
     self.item_table = items or {}
@@ -204,64 +358,91 @@ end
 
 function ShelfMenu:updateItems(select_number, no_recalculate_dimen)
     if self.view_mode == "list" then
-        -- Native list rendering: item entries already carry text/callback.
         Menu.updateItems(self, select_number, no_recalculate_dimen)
         return
     end
 
-    local old_dimen = self.dimen and self.dimen:copy()
+    local old_dimen = self.dimen and self.dimen.copy and self.dimen:copy() or nil
     self.layout = {}
-    self.item_group:clear()
-    self.page_info:resetLayout()
-    self.return_button:resetLayout()
-    self.content_group:resetLayout()
-    self:_recalculateDimen(no_recalculate_dimen)
+    if self.item_group and self.item_group.clear then self.item_group:clear() end
+    if self.page_info and self.page_info.resetLayout then self.page_info:resetLayout() end
+    if self.return_button and self.return_button.resetLayout then self.return_button:resetLayout() end
+    if self.content_group and self.content_group.resetLayout then self.content_group:resetLayout() end
+    if self._recalculateDimen then pcall(self._recalculateDimen, self, no_recalculate_dimen) end
 
-    local columns = self.grid_columns
-    local rows = self.grid_rows
-    local page_start = (self.page - 1) * self.grid_page_size + 1
-    local cell_width = math.floor((self.inner_dimen.w - 2 * Size.padding.fullscreen
-        - (columns - 1) * Size.span.horizontal_default) / columns)
-    local cell_height = math.floor(self.available_height / rows)
-    local text_budget = Screen:scaleBySize(34 + 20 + 24)
-    local cover_height = math.max(Screen:scaleBySize(52),
-        math.min(Screen:scaleBySize(140), cell_height - text_budget))
-    local cover_width = math.min(cell_width - 2 * Screen:scaleBySize(12),
-        math.floor(cover_height / 1.45))
-    cover_width = math.max(Screen:scaleBySize(50), cover_width)
-    cover_height = math.floor(cover_width * 1.45)
+    local inner_w = (self.inner_dimen and self.inner_dimen.w) or self.width or Screen:getWidth()
+    local avail_h = self.available_height or self.height or Screen:getHeight()
+    inner_w = math.max(Screen:scaleBySize(160), inner_w)
+    avail_h = math.max(Screen:scaleBySize(180), avail_h)
 
-    for row_index = 1, rows do
-        local row = HorizontalGroup:new{}
-        local layout_row = {}
-        table.insert(row, HorizontalSpan:new{ width = Size.padding.fullscreen })
-        for column_index = 1, columns do
-            local item_index = page_start + (row_index - 1) * columns + column_index - 1
-            local item = self.item_table[item_index]
-            if item then
-                item.idx = item_index
-                local card = createCard(self, item, cell_width, cell_height,
-                    cover_width, cover_height)
-                table.insert(row, card)
-                table.insert(layout_row, card)
-            else
-                table.insert(row, HorizontalSpan:new{ width = cell_width })
-            end
-            if column_index < columns then
-                table.insert(row, HorizontalSpan:new{ width = Size.span.horizontal_default })
-            end
-        end
-        table.insert(row, HorizontalSpan:new{ width = Size.padding.fullscreen })
-        table.insert(self.item_group, row)
-        if #layout_row > 0 then table.insert(self.layout, layout_row) end
+    local m = computeAdaptiveGrid(inner_w, avail_h)
+    local columns, rows = m.columns, m.rows
+    local page_size = columns * rows
+    self.grid_columns = columns
+    self.grid_rows = rows
+    self.grid_page_size = page_size
+    self.items_per_page = page_size
+    self.items_per_page_default = page_size
+    self.perpage = page_size
+
+    local total_items = #(self.item_table or {})
+    local total_pages = math.max(1, math.ceil(total_items / page_size))
+    if not self.page or self.page < 1 then
+        self.page = 1
+    elseif self.page > total_pages then
+        self.page = total_pages
     end
 
-    self:updatePageInfo(select_number)
-    self:mergeTitleBarIntoLayout()
-    UIManager:setDirty(self.show_parent, function()
-        local refresh_dimen = old_dimen and old_dimen:combine(self.dimen) or self.dimen
-        return "ui", refresh_dimen
-    end)
+    local page_start = (self.page - 1) * page_size + 1
+    if self.item_group then
+        table.insert(self.item_group, VerticalSpan:new{ width = m.top_pad })
+        for row_index = 1, rows do
+            local row = HorizontalGroup:new{}
+            local layout_row = {}
+            table.insert(row, HorizontalSpan:new{ width = m.outer_pad })
+            for column_index = 1, columns do
+                local item_index = page_start + (row_index - 1) * columns + column_index - 1
+                local item = self.item_table[item_index]
+                if item then
+                    item.idx = item_index
+                    local card = createCard(self, item, m)
+                    table.insert(row, card)
+                    table.insert(layout_row, card)
+                else
+                    table.insert(row, HorizontalSpan:new{ width = m.cell_w })
+                end
+                if column_index < columns then
+                    table.insert(row, HorizontalSpan:new{ width = m.col_gap })
+                end
+            end
+            table.insert(row, HorizontalSpan:new{ width = m.outer_pad })
+            table.insert(self.item_group, row)
+            if row_index < rows then
+                table.insert(self.item_group, VerticalSpan:new{ width = m.row_gap })
+            end
+            if #layout_row > 0 then table.insert(self.layout, layout_row) end
+        end
+        if m.bottom_pad and m.bottom_pad > 0 then
+            table.insert(self.item_group, VerticalSpan:new{ width = m.bottom_pad })
+        end
+    end
+
+    if self.updatePageInfo then pcall(self.updatePageInfo, self, select_number) end
+    if self.mergeTitleBarIntoLayout then pcall(self.mergeTitleBarIntoLayout, self) end
+
+    local dirty_target = self.show_parent or self
+    local refresh_dimen = (self.show_parent and self.show_parent ~= self and self.show_parent.dimen)
+        or (old_dimen and self.dimen and old_dimen:combine(self.dimen))
+        or self.dimen
+    if refresh_dimen then
+        UIManager:setDirty(dirty_target, function()
+            return "ui", refresh_dimen
+        end)
+    end
+
+    if type(self.on_page_change) == "function" then
+        pcall(self.on_page_change, self.page, self.page_num or total_pages)
+    end
 end
 
 return ShelfMenu

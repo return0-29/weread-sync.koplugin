@@ -254,7 +254,7 @@ function WeRead.make_read_payload(opts)
     if token == nil or token == "" then
         token = WeRead.DEFAULT_READER_TOKEN
     end
-    params.rt = math.max(0, math.floor(tonumber(opts.elapsed_seconds) or 0))
+    params.rt = math.max(0, math.min(4 * 60 * 60, math.floor(tonumber(opts.elapsed_seconds) or 0)))
     params.ts = ts
     params.rn = rn
     params.sg = Crypto.sha256_hex(tostring(ts) .. tostring(rn) .. token)

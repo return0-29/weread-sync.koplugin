@@ -36,13 +36,93 @@ local WeReadSync = WidgetContainer:extend{
     name = "weread_sync",
 }
 
+local pending_open_sync = nil -- { file_path = string, expires_at = number }
+
+local AUTO_SYNC_PROFILES = {
+    conservative = {
+        label = "省电（20 页 / 30 秒空闲 / 5 分钟冷却）",
+        short = "省电",
+        page_threshold = 20,
+        idle_delay = 30,
+        min_interval = 300,
+    },
+    standard = {
+        label = "标准（8 页 / 20 秒空闲 / 3 分钟冷却）",
+        short = "标准",
+        page_threshold = 8,
+        idle_delay = 20,
+        min_interval = 180,
+    },
+    active = {
+        label = "积极（3 页 / 10 秒空闲 / 1 分钟冷却）",
+        short = "积极",
+        page_threshold = 3,
+        idle_delay = 10,
+        min_interval = 60,
+    },
+}
+
+local function getAutoSyncProfile(key)
+    return AUTO_SYNC_PROFILES[tostring(key or "standard")] or AUTO_SYNC_PROFILES.standard
+end
+
+local function normalizeAutoSyncProfileKey(key)
+    key = tostring(key or "standard")
+    if AUTO_SYNC_PROFILES[key] then return key end
+    return "standard"
+end
+
+function WeReadSync:getAutoSyncMode()
+    if not self.settings or self.settings:get("auto_sync", false) ~= true then
+        return "off"
+    end
+    return normalizeAutoSyncProfileKey(self.settings:get("auto_sync_profile", "standard"))
+end
+
+function WeReadSync:setAutoSyncMode(mode)
+    if mode == "off" then
+        if self.settings then
+            self.settings:set("auto_sync", false)
+        end
+        if self.auto_sync then
+            self.auto_sync:setEnabled(false)
+        end
+        self:showInfo(_("已关闭自动同步，仅保留手动同步。"))
+        return
+    end
+    local norm = normalizeAutoSyncProfileKey(mode)
+    local cfg = AUTO_SYNC_PROFILES[norm]
+    local was_enabled = self.settings and self.settings:get("auto_sync", false) == true
+    if self.settings then
+        self.settings:set("auto_sync_profile", norm)
+        self.settings:set("auto_sync", true)
+    end
+    if self.auto_sync then
+        if type(self.auto_sync.configure) == "function" then
+            self.auto_sync:configure({
+                page_threshold = cfg.page_threshold,
+                idle_delay = cfg.idle_delay,
+                min_interval = cfg.min_interval,
+            })
+        end
+        self.auto_sync:setEnabled(true)
+    end
+    if not was_enabled then
+        self:onReaderReady()
+    end
+    self:showInfo(string.format(
+        _("已设为「%s」档：每 %d 页、空闲 %d 秒、冷却 %d 秒。"),
+        cfg.short, cfg.page_threshold, cfg.idle_delay, cfg.min_interval
+    ))
+end
+
 function WeReadSync:init()
     self.sync_generation = 0
     self.book_info_cache = {}
     self.active_document_path = nil
     self.last_position_snapshot = nil
     self.settings = Settings:new()
-    self.api = API:new({ settings = self.settings, timeout = 8 })
+    self.api = API:new({ settings = self.settings, timeout = 12 })
     self.web_client = WebClient:new(self.settings, { timeout = 8 })
     self.qr_login = QRLogin:new(self, self.web_client, self.settings)
     self.reader_context = ReaderContext:new(self.api, self.web_client)
@@ -51,24 +131,43 @@ function WeReadSync:init()
         tolerance = 0.5,
         identity = Identity,
     })
+    local profile = AUTO_SYNC_PROFILES.standard
+    if self.settings and type(self.settings.get) == "function" then
+        local ok_p, saved_key = pcall(self.settings.get, self.settings, "auto_sync_profile", "standard")
+        if ok_p then profile = getAutoSyncProfile(saved_key) end
+    end
     self.auto_sync = AutoSync:new(UIManager, function(reason)
         self:syncCurrentBook({ automatic = true, reason = reason })
     end, {
-        page_threshold = 8,
-        idle_delay = 20,
-        min_interval = 180,
+        page_threshold = profile.page_threshold,
+        idle_delay = profile.idle_delay,
+        min_interval = profile.min_interval,
+        recovery_min_interval = 30,
         is_online = function() return NetworkMgr:isOnline() end,
     })
     self.auto_sync:setEnabled(self.settings:get("auto_sync", false))
 
     -- OTA 自更新组件。当前版本来自 _meta.lua；plugin_path 由 pluginloader 注入
     -- 到实例（self.path）。任何一步失败都不影响插件其他功能。
-    local version = "0.0.0"
-    local ok_meta, meta = pcall(require, "_meta")
-    if ok_meta and type(meta) == "table" and meta.version then
-        version = tostring(meta.version)
+    local version
+    local plugin_dir = self.path
+    if not plugin_dir or plugin_dir == "" then
+        local info = debug and debug.getinfo and debug.getinfo(1, "S")
+        if info and type(info.source) == "string" and info.source:sub(1, 1) == "@" then
+            plugin_dir = info.source:sub(2):match("^(.*)/[^/]+$")
+        end
     end
-    self.current_version = version
+    if plugin_dir and plugin_dir ~= "" then
+        local ok_meta, meta = pcall(dofile, plugin_dir .. "/_meta.lua")
+        if ok_meta and type(meta) == "table" and meta.version then
+            version = tostring(meta.version)
+        end
+    end
+    if (not version or version == "") and type(self.version) == "string" and self.version ~= "" then
+        version = self.version
+    end
+    self.current_version = version or "0.0.0"
+    version = self.current_version
     self.updater = Updater:new({
         current_version = version,
         plugin_path = self.path,
@@ -80,6 +179,14 @@ function WeReadSync:init()
     -- Optional SimpleUI integration: registers quick actions and home screen
     -- modules. Silently does nothing when SimpleUI is not installed.
     SimpleUI.attach()
+
+    local pending_notice = self.settings:get("pending_restart_notice", nil)
+    if pending_notice then
+        self.settings:set("pending_restart_notice", nil)
+        UIManager:scheduleIn(0.6, function()
+            self:showInfo(string.format(_("重启完成，当前版本 %s"), self.current_version), 2.5)
+        end)
+    end
 end
 
 function WeReadSync:startAutoSyncForCurrentBook(skip_initial_check)
@@ -96,8 +203,12 @@ function WeReadSync:startAutoSyncForCurrentBook(skip_initial_check)
 end
 
 function WeReadSync:onReaderReady()
-    if not self.auto_sync or not self.ui or not self.ui.document then return end
+    if not self.ui or not self.ui.document then return end
     local file_path = self.ui.document.file
+    if self.sync_manager then
+        self.sync_manager:noteReaderReady(file_path)
+    end
+    if not self.auto_sync then return end
     if self.active_document_path ~= file_path then
         self.sync_generation = self.sync_generation + 1
         self.active_document_path = file_path
@@ -105,6 +216,16 @@ function WeReadSync:onReaderReady()
         self:maybePromptBinding()
     end
     self.auto_sync:setEnabled(self.settings:get("auto_sync", false) == true)
+
+    if pending_open_sync and pending_open_sync.file_path == file_path
+        and os.time() <= (pending_open_sync.expires_at or 0) then
+        pending_open_sync = nil
+        local resume_auto = self.settings:get("auto_sync", false) == true
+        UIManager:nextTick(function()
+            self:syncCurrentBook({ resume_auto_sync = resume_auto })
+        end)
+        return
+    end
 
     local pending = self.settings:getPendingCheckpoint(file_path)
     if pending then
@@ -216,6 +337,281 @@ function WeReadSync:onPageUpdate(page)
     if self.auto_sync then self.auto_sync:onPageUpdate(page) end
 end
 
+local function compact_position(position)
+    if type(position) ~= "table" then return nil end
+    return {
+        fraction = tonumber(position.fraction),
+        percent = tonumber(position.percent),
+        current_page = tonumber(position.current_page),
+        total_pages = tonumber(position.total_pages),
+        file_path = position.file_path,
+        chapter_title = position.chapter_title,
+        chapter_start_page = tonumber(position.chapter_start_page),
+        chapter_end_page = tonumber(position.chapter_end_page),
+        chapter_fraction = tonumber(position.chapter_fraction),
+        snippet = position.snippet,
+        elapsed_seconds = tonumber(position.elapsed_seconds),
+    }
+end
+
+function WeReadSync:enqueuePendingUpload(book_id, title, position)
+    book_id = tostring(book_id or "")
+    if book_id == "" or type(position) ~= "table" then return end
+    local snap = compact_position(position)
+    if not snap then return end
+    self.settings:update("pending_uploads", function(q)
+        q[book_id] = {
+            book_id = book_id,
+            title = tostring(title or book_id),
+            position = snap,
+            saved_at = os.time(),
+        }
+    end)
+end
+
+function WeReadSync:removePendingUpload(book_id)
+    book_id = tostring(book_id or "")
+    if book_id == "" then return end
+    self.settings:update("pending_uploads", function(q)
+        q[book_id] = nil
+    end)
+end
+
+function WeReadSync:recordLastSync(action, percent)
+    self.settings:set("last_sync", {
+        action = action,
+        percent = tonumber(percent),
+        at = os.time(),
+    })
+end
+
+function WeReadSync:lastSyncText()
+    local last = self.settings:get("last_sync", nil)
+    if type(last) ~= "table" or not tonumber(last.at) then
+        return _("上次同步：暂无记录")
+    end
+    local action_text = last.action == "uploaded" and _("已上传")
+        or last.action == "downloaded" and _("已拉取") or tostring(last.action or "")
+    return string.format(_("上次同步：%s %s %.2f%%"),
+        os.date("%m-%d %H:%M", tonumber(last.at)), action_text,
+        tonumber(last.percent) or 0)
+end
+
+function WeReadSync:recordLastSyncedPosition(book_id, position)
+    book_id = tostring(book_id or "")
+    if book_id == "" or type(position) ~= "table" then return end
+    local percent = tonumber(position.percent)
+    if not percent then return end
+    self.settings:update("last_synced_positions", function(m)
+        m[book_id] = {
+            percent = percent,
+            page = tonumber(position.page),
+            saved_at = os.time(),
+        }
+    end)
+end
+
+function WeReadSync:hasProgressChangedSinceLastRecord(book_id, position)
+    book_id = tostring(book_id or "")
+    if book_id == "" or type(position) ~= "table" then return false end
+    local cur_pct = tonumber(position.percent)
+    local cur_page = tonumber(position.page)
+    if not cur_pct then return false end
+
+    local q = self.settings:get("pending_uploads", {})
+    if type(q) == "table" and type(q[book_id]) == "table" and type(q[book_id].position) == "table" then
+        local q_pct = tonumber(q[book_id].position.percent)
+        local q_page = tonumber(q[book_id].position.page)
+        if q_pct and math.abs(cur_pct - q_pct) <= 0.05 and (not cur_page or not q_page or cur_page == q_page) then
+            return false
+        end
+    end
+
+    local synced = self.settings:get("last_synced_positions", {})
+    if type(synced) == "table" and type(synced[book_id]) == "table" then
+        local s_pct = tonumber(synced[book_id].percent)
+        local s_page = tonumber(synced[book_id].page)
+        if s_pct and math.abs(cur_pct - s_pct) <= 0.05 and (not cur_page or not s_page or cur_page == s_page) then
+            return false
+        end
+    end
+
+    return true
+end
+
+function WeReadSync:flushPendingUploads()
+    local q = self.settings:get("pending_uploads", {})
+    if type(q) ~= "table" then return end
+    local items = {}
+    for _, item in pairs(q) do
+        if type(item) == "table" and tostring(item.book_id or "") ~= "" and type(item.position) == "table" then
+            items[#items + 1] = item
+        end
+    end
+    if #items == 0 then
+        self:showInfo(_("没有待补传的离线进度。"))
+        return
+    end
+    if not NetworkMgr:isOnline() then
+        NetworkMgr:promptWifiOn()
+        self:showInfo(_("当前未连接网络，请联网后再补传。"))
+        return
+    end
+    if not Cookie.hasLogin(self.settings:getWebCookies()) then
+        self:showInfo(_("请先完成 Web Reader 扫码登录再补传进度。"))
+        return
+    end
+    if self.uploader and self.uploader.busy then
+        self:showInfo(_("当前有上传任务正在进行，请稍后再补传。"))
+        return
+    end
+
+    local busy = self:showBusyDialog(_("正在补传进度"), string.format(_("共 %d 本待上传……"), #items))
+    local ok_count, fail_count = 0, 0
+    local idx = 0
+    local function next_item()
+        idx = idx + 1
+        local item = items[idx]
+        if not item then
+            if busy then busy.close() end
+            self:showInfo(string.format(_("离线进度补传完成：成功 %d 本，失败 %d 本。"), ok_count, fail_count))
+            return
+        end
+        local started = pcall(self.uploader.upload, self.uploader, item.book_id, item.position, function(result, err)
+            if result then
+                ok_count = ok_count + 1
+                self:removePendingUpload(item.book_id)
+            elseif err == "upload_busy" then
+                if busy then busy.close() end
+                self:showInfo(_("当前有上传任务正在进行，请稍后再补传。"))
+                return
+            else
+                fail_count = fail_count + 1
+            end
+            next_item()
+        end)
+        if not started then
+            fail_count = fail_count + 1
+            next_item()
+        end
+    end
+    next_item()
+end
+
+function WeReadSync:checkPendingUploads(manual)
+    local q = self.settings:get("pending_uploads", {})
+    local count = 0
+    if type(q) == "table" then
+        for _, item in pairs(q) do
+            if type(item) == "table" and tostring(item.book_id or "") ~= "" then
+                count = count + 1
+            end
+        end
+    end
+    if count == 0 then
+        if manual then self:showInfo(_("没有待补传的离线进度。")) end
+        return
+    end
+    if manual then
+        self:flushPendingUploads()
+        return
+    end
+    if not NetworkMgr:isOnline() or not Cookie.hasLogin(self.settings:getWebCookies()) then
+        return
+    end
+    if self._pending_upload_dialog_open then
+        return
+    end
+    local dialog
+    dialog = ButtonDialog:new{
+        title = string.format(_("检测到 %d 本书有离线期间未上传的进度，是否立即补传？"), count),
+        buttons = {
+            {{
+                text = _("立即补传"),
+                callback = function()
+                    self._pending_upload_dialog_open = false
+                    UIManager:close(dialog)
+                    self:flushPendingUploads()
+                end,
+            }},
+            {{
+                text = _("清空队列"),
+                callback = function()
+                    self._pending_upload_dialog_open = false
+                    UIManager:close(dialog)
+                    self.settings:set("pending_uploads", {})
+                    self:showInfo(_("已清空待上传队列。"))
+                end,
+            }},
+            {{
+                text = _("稍后"),
+                callback = function()
+                    self._pending_upload_dialog_open = false
+                    UIManager:close(dialog)
+                end,
+            }},
+        },
+    }
+    local original_on_close = dialog.onCloseWidget
+    dialog.onCloseWidget = function(widget)
+        self._pending_upload_dialog_open = false
+        if original_on_close then original_on_close(widget) end
+    end
+    self._pending_upload_dialog_open = true
+    UIManager:show(dialog)
+end
+
+function WeReadSync:promptUploadOnClose(title, book_id, position, uploader, settings)
+    if not uploader or not position or tostring(book_id or "") == "" then return end
+    if not NetworkMgr:isOnline() or not Cookie.hasLogin(settings:getWebCookies()) then return end
+    local percent = tonumber(position.percent) or ((tonumber(position.fraction) or 0) * 100)
+    local dialog
+    local dialog_title = string.format(
+        _("已关闭《%s》\n当前本地进度：%.2f%%\n是否将进度上传到微信读书云端？"),
+        tostring(title or book_id),
+        percent
+    )
+    dialog = ButtonDialog:new{
+        title = dialog_title,
+        buttons = {
+            {{
+                text = _("上传进度到云端"),
+                callback = function()
+                    UIManager:close(dialog)
+                    local busy = self:showBusyDialog(_("正在上传本地进度"), _("正在同步到微信读书云端……"))
+                    local elapsed = self.sync_manager
+                        and self.sync_manager:elapsedReadingSeconds(position.file_path) or 0
+                    position.elapsed_seconds = elapsed
+                    local started, start_err = pcall(uploader.upload, uploader, book_id, position, function(result, err)
+                        if busy then busy.close() end
+                        if not result then
+                            self:enqueuePendingUpload(book_id, title, position)
+                            self:showInfo(_("上传进度失败（已加入离线补传队列）：") .. tostring(err), 2.5)
+                            return
+                        end
+                        self:removePendingUpload(book_id)
+                        self:recordLastSyncedPosition(book_id, position)
+                        self:showInfo(string.format(
+                            _("已上传《%s》进度到微信读书云端。\n当前进度：%.2f%%"),
+                            tostring(title or book_id),
+                            tonumber(result.progress) or percent
+                        ), 2.5)
+                    end, { elapsed_seconds = elapsed })
+                    if not started then
+                        if busy then busy.close() end
+                        self:showInfo(_("无法开始上传进度：") .. tostring(start_err), 2.5)
+                    end
+                end,
+            }},
+            {{
+                text = _("暂不上传"),
+                callback = function() UIManager:close(dialog) end,
+            }},
+        },
+    }
+    UIManager:show(dialog)
+end
+
 function WeReadSync:onCloseDocument()
     local path = (self.ui and self.ui.document and self.ui.document.file) or self.active_document_path
     local position = Position.fromUI(self.ui)
@@ -223,8 +619,8 @@ function WeReadSync:onCloseDocument()
         and self.last_position_snapshot.file_path == path then
         position = self.last_position_snapshot
     end
+    local binding = path and self.settings:getBookBinding(path) or nil
     if path and position and not self.settings:getPendingCheckpoint(path) then
-        local binding = self.settings:getBookBinding(path)
         local identity
         if binding then
             local ok, value = pcall(Identity.quickFromFile, path)
@@ -238,12 +634,44 @@ function WeReadSync:onCloseDocument()
             self.settings:setPendingCheckpoint(path, checkpoint)
         end
     end
+    if path and position and type(binding) == "table" and tostring(binding.book_id or "") ~= "" then
+        local book_id = tostring(binding.book_id)
+        local title = tostring(binding.title or path:gsub(".*/", ""):gsub("%.[^%.]*$", ""))
+        if NetworkMgr:isOnline() and Cookie.hasLogin(self.settings:getWebCookies()) then
+            local uploader = self.uploader
+            local settings = self.settings
+            UIManager:nextTick(function()
+                self:promptUploadOnClose(title, book_id, position, uploader, settings)
+            end)
+        else
+            -- 离线或未登录时不弹窗，静默写入待补传队列
+            self:enqueuePendingUpload(book_id, title, position)
+        end
+    end
+    self:closeBottomHint()
     self.sync_generation = (self.sync_generation or 0) + 1
     self.active_document_path = nil
     self.last_position_snapshot = nil
     if self.auto_sync then self.auto_sync:onCloseDocument() end
 end
 function WeReadSync:onSuspend()
+    -- B2: 休眠前静默检查，仅当当前已绑定书籍进度相对上次记录/同步有变化时才写入待补传队列
+    pcall(function()
+        local path = (self.ui and self.ui.document and self.ui.document.file) or self.active_document_path
+        if not path or path == "" then return end
+        local binding = self.settings and self.settings:getBookBinding(path) or nil
+        if type(binding) ~= "table" or tostring(binding.book_id or "") == "" then return end
+        local position = Position.fromUI(self.ui)
+        if not position and self.last_position_snapshot
+            and self.last_position_snapshot.file_path == path then
+            position = self.last_position_snapshot
+        end
+        if not position then return end
+        local book_id = tostring(binding.book_id)
+        if not self:hasProgressChangedSinceLastRecord(book_id, position) then return end
+        local title = tostring(binding.title or path:gsub(".*/", ""):gsub("%.[^%.]*$", ""))
+        self:enqueuePendingUpload(book_id, title, position)
+    end)
     if self.auto_sync then self.auto_sync:onSuspend() end
 end
 
@@ -253,6 +681,12 @@ end
 
 function WeReadSync:onNetworkConnected()
     if self.auto_sync then self.auto_sync:onNetworkConnected() end
+    local auto_handling = self.auto_sync and self.auto_sync.enabled and self.active_document_path ~= nil
+    if not auto_handling then
+        UIManager:nextTick(function()
+            pcall(self.checkPendingUploads, self, false)
+        end)
+    end
 end
 
 function WeReadSync:onNetworkDisconnecting()
@@ -260,13 +694,115 @@ function WeReadSync:onNetworkDisconnecting()
 end
 
 function WeReadSync:onCloseWidget()
+    self:closeBottomHint()
     self.sync_generation = (self.sync_generation or 0) + 1
     self.active_document_path = nil
+    self._pending_upload_dialog_open = false
     if self.auto_sync then self.auto_sync:onCloseWidget() end
 end
 
 function WeReadSync:showInfo(message, timeout)
-    UIManager:show(InfoMessage:new{ text = message, timeout = timeout })
+    local msg = InfoMessage:new{ text = message, timeout = timeout or 2.5 }
+    local original_on_close = msg.onCloseWidget
+    msg.onCloseWidget = function(widget)
+        if original_on_close then original_on_close(widget) end
+        UIManager:nextTick(function()
+            pcall(UIManager.setDirty, UIManager, "all", "full")
+        end)
+    end
+    UIManager:show(msg)
+    return msg
+end
+
+function WeReadSync:closeBottomHint()
+    if self._bottom_hint_timer then
+        pcall(UIManager.unschedule, UIManager, self._bottom_hint_timer)
+        self._bottom_hint_timer = nil
+    end
+    local widget = self._bottom_hint_widget
+    local dimen = self._bottom_hint_dimen
+    self._bottom_hint_widget = nil
+    self._bottom_hint_dimen = nil
+    if widget then
+        pcall(UIManager.close, UIManager, widget)
+        if dimen then
+            UIManager:nextTick(function()
+                pcall(UIManager.setDirty, UIManager, nil, "partial", dimen)
+            end)
+        end
+    end
+end
+
+-- 阅读页底部居中轻量小字提示：无大框、无图标、不遮挡正文，消失时仅局部刷新。
+function WeReadSync:showBottomHint(text, timeout)
+    self:closeBottomHint()
+    local ok, widget, dimen = pcall(function()
+        local Blitbuffer = require("ffi/blitbuffer")
+        local BottomContainer = require("ui/widget/container/bottomcontainer")
+        local FrameContainer = require("ui/widget/container/framecontainer")
+        local TextWidget = require("ui/widget/textwidget")
+        local VerticalGroup = require("ui/widget/verticalgroup")
+        local VerticalSpan = require("ui/widget/verticalspan")
+        local Geom = require("ui/geometry")
+
+        local screen_w = Screen:getWidth()
+        local screen_h = Screen:getHeight()
+        local bottom_offset = Screen:scaleBySize(34)
+        local pad_h = Screen:scaleBySize(10)
+        local pad_v = Screen:scaleBySize(3)
+        local tw = TextWidget:new{
+            text = tostring(text or ""),
+            face = Font:getFace("smallinfofont"),
+            fgcolor = Blitbuffer.COLOR_DARK_GRAY,
+            max_width = math.floor(screen_w * 0.72),
+        }
+        local box = FrameContainer:new{
+            background = Blitbuffer.COLOR_WHITE,
+            bordersize = 0,
+            padding_left = pad_h,
+            padding_right = pad_h,
+            padding_top = pad_v,
+            padding_bottom = pad_v,
+            tw,
+        }
+        local box_size = box:getSize()
+        local w = BottomContainer:new{
+            dimen = Geom:new{ x = 0, y = 0, w = screen_w, h = screen_h },
+            VerticalGroup:new{
+                align = "center",
+                box,
+                VerticalSpan:new{ width = bottom_offset },
+            },
+        }
+        local region = Geom:new{
+            x = math.max(0, math.floor((screen_w - box_size.w) / 2) - 4),
+            y = math.max(0, screen_h - bottom_offset - box_size.h - 4),
+            w = math.min(screen_w, box_size.w + 8),
+            h = math.min(screen_h, box_size.h + 8),
+        }
+        return w, region
+    end)
+    if not ok or not widget then return nil end
+    self._bottom_hint_widget = widget
+    self._bottom_hint_dimen = dimen
+    pcall(UIManager.show, UIManager, widget)
+    if dimen then
+        pcall(UIManager.setDirty, UIManager, widget, "ui", dimen)
+    end
+    if timeout and timeout > 0 then
+        local timer
+        timer = function()
+            if self._bottom_hint_timer == timer then
+                self._bottom_hint_timer = nil
+            end
+            if self._bottom_hint_widget == widget then
+                self:closeBottomHint()
+            end
+        end
+        self._bottom_hint_timer = timer
+        UIManager:scheduleIn(timeout, timer)
+    end
+    return widget
 end
 
 -- 显示一个带动画的忙碌进度条，用于需要等待网络的异步流程。
@@ -342,6 +878,8 @@ function WeReadSync:configureApiKey()
                     local key = dialog:getInputText():gsub("^%s+", ""):gsub("%s+$", "")
                     self.settings:setApiKey(key)
                     UIManager:close(dialog)
+                    pcall(SimpleUI.resetShelf)
+                    pcall(SimpleUI.refreshScreens)
                     self:showInfo(key ~= "" and _("API Key 已保存在本机。") or _("API Key 已清空。"))
                 end,
             },
@@ -374,7 +912,69 @@ function WeReadSync:showBookShelf()
         self:showInfo(_("无法打开书架：") .. tostring(view))
         return
     end
+    self.active_shelf_view = view
     UIManager:show(view)
+end
+
+-- 绑定状态变化后刷新正在显示的本地书架标签（已关联/未关联）。
+function WeReadSync:refreshActiveLocalShelf()
+    local view = self.active_shelf_view
+    if view and not view.closed
+        and type(view.refreshLocalShelfIfVisible) == "function" then
+        pcall(view.refreshLocalShelfIfVisible, view)
+    end
+end
+
+function WeReadSync:findBoundFileForBookId(book_id)
+    book_id = tostring(book_id or "")
+    if book_id == "" then return nil end
+    local bindings = self.settings:get("book_bindings", {})
+    if type(bindings) ~= "table" then return nil end
+    for file_path, binding in pairs(bindings) do
+        if type(binding) == "table" and tostring(binding.book_id or "") == book_id then
+            return file_path, binding
+        end
+    end
+    return nil
+end
+
+function WeReadSync:openLinkedBookAndSync(file_path)
+    if type(file_path) ~= "string" or file_path == "" then
+        self:showInfo(_("无法确定要打开的本地书籍路径。"))
+        return
+    end
+    local f = io.open(file_path, "rb")
+    if not f then
+        self:showInfo(_("找不到本地书籍文件，可能已被移动或删除：") .. file_path)
+        return
+    end
+    f:close()
+
+    if self.active_shelf_view and not self.active_shelf_view.closed then
+        pcall(self.active_shelf_view.closeView, self.active_shelf_view)
+        self.active_shelf_view = nil
+    end
+
+    local ReaderUI = require("apps/reader/readerui")
+    local active_rui = ReaderUI.instance
+    if active_rui and active_rui.document and active_rui.document.file == file_path then
+        local active_plugin = active_rui.weread_sync or self
+        UIManager:nextTick(function()
+            active_plugin:syncCurrentBook()
+        end)
+        return
+    end
+
+    pending_open_sync = {
+        file_path = file_path,
+        expires_at = os.time() + 30,
+    }
+    local ok, err = pcall(ReaderUI.showReader, ReaderUI, file_path)
+    if not ok then
+        pending_open_sync = nil
+        logger.err("WeReadSync: failed to open reader", tostring(err))
+        self:showInfo(_("无法打开书籍：") .. tostring(err))
+    end
 end
 function WeReadSync:showBookDetails(book)
     book = type(book) == "table" and book or {}
@@ -414,8 +1014,9 @@ function WeReadSync:showBookDetails(book)
         if record.wordCount then
             details[#details + 1] = _("字数：") .. tostring(record.wordCount)
         end
-        if record.newRating then
-            details[#details + 1] = _("评分：") .. string.format("%.1f", tonumber(record.newRating) / 10)
+        local rating = tonumber(record.newRating)
+        if rating then
+            details[#details + 1] = _("评分：") .. string.format("%.1f", rating / 10)
         end
         local detail_text = table.concat(details, "\n")
         if detail_text ~= "" then detail_text = detail_text .. "\n\n" end
@@ -424,8 +1025,18 @@ function WeReadSync:showBookDetails(book)
         local position = Position.fromUI(self.ui)
         local current_binding = position and position.file_path
             and self.settings:getBookBinding(position.file_path)
+        local bound_file_path = self:findBoundFileForBookId(book_id)
         local dialog
         local buttons = {}
+        if bound_file_path then
+            buttons[#buttons + 1] = {{
+                text = _("打开书籍"),
+                callback = function()
+                    UIManager:close(dialog)
+                    self:openLinkedBookAndSync(bound_file_path)
+                end,
+            }}
+        end
         if position and position.file_path then
             if current_binding and tostring(current_binding.book_id or "") == book_id then
                 buttons[#buttons + 1] = {{
@@ -461,11 +1072,15 @@ function WeReadSync:showBookDetails(book)
             title = title .. (author ~= "" and ("\n" .. author) or ""),
             buttons = buttons,
         }
-        -- 先显示再追加正文，避免依赖尚未布局的可用宽度。
         -- 正文仅用文字、不嵌封面缩略图，规避 Android 端 native 渲染崩溃。
-        UIManager:show(dialog)
         local width = math.max(Screen:scaleBySize(120),
-            Screen:getWidth() - 2 * Screen:scaleBySize(24))
+            math.min(Screen:getWidth() - Screen:scaleBySize(80), Screen:scaleBySize(560)))
+        if type(dialog.getAddedWidgetAvailableWidth) == "function" then
+            local ok_w, avail_w = pcall(dialog.getAddedWidgetAvailableWidth, dialog)
+            if ok_w and tonumber(avail_w) and tonumber(avail_w) > Screen:scaleBySize(120) then
+                width = tonumber(avail_w)
+            end
+        end
         local add_ok, add_err = pcall(dialog.addWidget, dialog, ScrollTextWidget:new{
             text = detail_text,
             width = width,
@@ -476,6 +1091,7 @@ function WeReadSync:showBookDetails(book)
         if not add_ok then
             logger.warn("WeReadSync: unable to attach book details widget", tostring(add_err))
         end
+        UIManager:show(dialog)
     end
 
     local cached = self.book_info_cache[book_id]
@@ -595,8 +1211,16 @@ function WeReadSync:bindShelfBookToCurrentDocument(book, record)
                 self:showInfo(_("保存书籍关联失败：") .. tostring(save_err))
                 return
             end
-            self:showInfo(string.format(_("已关联当前本地书籍。\n书名：%s\n作者：%s"),
-                title, author ~= "" and author or _("未知")))
+            self:refreshActiveLocalShelf()
+            if NetworkMgr:isOnline() and self.settings:get("api_key", "") ~= "" then
+                self:showInfo(string.format(_("已关联《%s》，正在检查云端进度……"), title), 1.5)
+                UIManager:nextTick(function()
+                    self:syncCurrentBook()
+                end)
+            else
+                self:showInfo(string.format(_("已关联当前本地书籍。\n书名：%s\n作者：%s"),
+                    title, author ~= "" and author or _("未知")))
+            end
         end)
         if not ok then
             logger.err("WeReadSync: unable to finish binding", tostring(cb_err))
@@ -645,8 +1269,28 @@ function WeReadSync:bindLocalFileToCloudBook(file_path, cloud_book)
                 self:showInfo(_("保存书籍关联失败：") .. tostring(save_err))
                 return
             end
-            self:showInfo(string.format(_("已关联本地书籍。\n书名：%s\n作者：%s"),
-                title, author ~= "" and author or _("未知")))
+            self:refreshActiveLocalShelf()
+            local dialog
+            dialog = ButtonDialog:new{
+                title = string.format(_("已关联《%s》\n作者：%s\n\n是否立即打开并检查云端进度？"),
+                    title, author ~= "" and author or _("未知")),
+                buttons = {
+                    {{
+                        text = _("打开并检查云端进度"),
+                        callback = function()
+                            UIManager:close(dialog)
+                            self:openLinkedBookAndSync(file_path)
+                        end,
+                    }},
+                    {{
+                        text = _("稍后再说"),
+                        callback = function()
+                            UIManager:close(dialog)
+                        end,
+                    }},
+                },
+            }
+            UIManager:show(dialog)
         end)
         if not ok then
             logger.err("WeReadSync: unable to finish local binding", tostring(cb_err))
@@ -673,6 +1317,13 @@ function WeReadSync:showLocalBookMenu(local_book)
         title = title,
         buttons = {
             {{
+                text = _("打开书籍"),
+                callback = function()
+                    UIManager:close(dialog)
+                    self:openLinkedBookAndSync(local_book.file_path)
+                end,
+            }},
+            {{
                 text = _("查看云端进度"),
                 callback = function()
                     UIManager:close(dialog)
@@ -684,6 +1335,7 @@ function WeReadSync:showLocalBookMenu(local_book)
                 callback = function()
                     UIManager:close(dialog)
                     self.settings:unbindBook(local_book.file_path)
+                    self:refreshActiveLocalShelf()
                     self:showInfo(_("已解除该本地书籍的关联。"))
                 end,
             }},
@@ -825,17 +1477,71 @@ function WeReadSync:showCloudProgressForBook(book, title)
                     self:showInfo(_("读取云端进度失败：") .. tostring(err))
                     return
                 end
-                local progress_text = context.cloud_progress_available
-                    and string.format("%.0f%%", context.percent) or _("暂无阅读进度")
+                local progress_text
+                if context.cloud_progress_available then
+                    local raw_pct = tonumber(context.percent) or 0
+                    if raw_pct < 1 and type(context.chapters) == "table" and #context.chapters > 0 then
+                        local ok_pm, PositionMapper = pcall(require, "weread_sync/position_mapper")
+                        if ok_pm and PositionMapper and type(PositionMapper.remoteToLocal) == "function" then
+                            local ok_m, mapped = pcall(PositionMapper.remoteToLocal, context.chapters, {
+                                chapter_uid = context.chapter_uid,
+                                chapter_idx = context.chapter_idx,
+                                chapter_offset = context.chapter_offset,
+                            })
+                            if ok_m and type(mapped) == "table" and tonumber(mapped.percent) and mapped.percent >= 1 then
+                                progress_text = string.format(_("约 %.0f%%（接口返回 %.0f%%，按章节推算）"), mapped.percent, raw_pct)
+                            end
+                        end
+                    end
+                    if not progress_text then
+                        progress_text = string.format("%.0f%%", raw_pct)
+                    end
+                else
+                    progress_text = _("暂无阅读进度")
+                end
                 local chapter_text = context.chapter_title
                     or tostring(context.chapter_uid or _("未知"))
-                self:showInfo(string.format(
+                local bound_path
+                local bindings = self.settings and self.settings:get("book_bindings", {}) or {}
+                if type(bindings) == "table" then
+                    for fp, b in pairs(bindings) do
+                        if type(b) == "table" and tostring(b.book_id or "") == book_id then
+                            bound_path = fp
+                            break
+                        end
+                    end
+                end
+                local msg = string.format(
                     _("《%s》\n云端进度：%s\n当前章节：%s\n目录章节：%d 章"),
                     tostring(context.title or title or book.title or book_id),
                     progress_text,
                     chapter_text,
                     #(context.chapters or {})
-                ))
+                )
+                local buttons = {}
+                if bound_path and context.cloud_progress_available then
+                    local dialog
+                    buttons[#buttons + 1] = {{
+                        text = _("打开并拉取云端进度"),
+                        callback = function()
+                            UIManager:close(dialog)
+                            self:openLinkedBookAndSync(bound_path)
+                        end,
+                    }}
+                    buttons[#buttons + 1] = {{
+                        text = _("关闭"),
+                        callback = function()
+                            UIManager:close(dialog)
+                        end,
+                    }}
+                    dialog = ButtonDialog:new{
+                        title = msg,
+                        buttons = buttons,
+                    }
+                    UIManager:show(dialog)
+                else
+                    self:showInfo(msg)
+                end
             end)
             if not ok then
                 logger.err("WeReadSync: cloud progress display failed", tostring(callback_err))
@@ -878,6 +1584,8 @@ function WeReadSync:unbindCurrentBook()
                 callback = function()
                     UIManager:close(dialog)
                     self.settings:unbindBook(position.file_path)
+                    self:refreshActiveLocalShelf()
+                    pcall(SimpleUI.refreshScreens)
                     self:showInfo(_("当前本地书籍已解除绑定。"))
                 end,
             }},
@@ -987,11 +1695,23 @@ function WeReadSync:showSyncChoiceDialog(snapshot, on_resolved)
             if not result then
                 self:showInfo(_("同步操作失败：") .. tostring(err))
             elseif result.action == "uploaded" then
+                self:recordLastSync("uploaded", result.percent)
+                self:removePendingUpload(result.book_id or snapshot.book_id)
+                self:recordLastSyncedPosition(result.book_id or snapshot.book_id, snapshot.local_position)
                 self:showInfo(string.format(
-                    _("已选择本地进度，微信读书已接受上报。\n本地进度：%.2f%%\n阅读时长 rt：0"),
-                    result.percent
+                    _("已选择本地进度，微信读书已接受上报。\n本地进度：%.2f%%\n阅读时长 rt：%d 秒"),
+                    result.percent, result.rt or 0
                 ))
             elseif result.action == "downloaded" then
+                self:recordLastSync("downloaded", result.percent)
+                local jumped_pos = Position.fromUI(self.ui)
+                if not jumped_pos and result.percent then
+                    jumped_pos = { percent = tonumber(result.percent) }
+                end
+                if jumped_pos then
+                    self:recordLastSyncedPosition(result.book_id or snapshot.book_id, jumped_pos)
+                end
+                self:removePendingUpload(result.book_id or snapshot.book_id)
                 self:showInfo(string.format(
                     _("已跳转到微信读书云端进度：%.2f%%。"),
                     result.percent
@@ -1047,7 +1767,7 @@ function WeReadSync:showSyncChoiceDialog(snapshot, on_resolved)
     local title
     if snapshot.cloud_progress_available then
         title = string.format(
-            _("检测到进度差异。\n本地：%.2f%%\n云端：%.2f%%\n差值：%+.2f 个百分点"),
+            _("检测到进度差异。\n本地：%.2f%%\n云端：%.2f%%\n差值（云端−本地）：%+.2f 个百分点"),
             snapshot.local_position.percent,
             snapshot.cloud_position_percent or snapshot.cloud_percent,
             snapshot.delta
@@ -1104,6 +1824,14 @@ function WeReadSync:syncCurrentBook(options)
         resumeAutoSyncAfterCheckpoint()
         return
     end
+    if not NetworkMgr:isOnline() then
+        if not automatic then
+            NetworkMgr:promptWifiOn()
+            self:showInfo(_("当前未连接网络，请先连接 Wi-Fi 后再同步。"))
+        end
+        resumeAutoSyncAfterCheckpoint()
+        return
+    end
     -- A checkpoint choice resumes the explicit manual sync. Reattach automatic
     -- page tracking without scheduling a duplicate initial cloud inspection.
     resumeAutoSyncAfterCheckpoint()
@@ -1120,7 +1848,16 @@ function WeReadSync:syncCurrentBook(options)
             return
         end
         if not snapshot then
-            if not automatic then self:showInfo(_("同步检查失败：") .. tostring(err)) end
+            if not automatic then
+                local err_str = tostring(err or "")
+                if err_str:find("network_error", 1, true)
+                    or err_str:find("wantread", 1, true)
+                    or err_str:find("name resolution", 1, true) then
+                    self:showInfo(_("网络连接失败或超时（请确认 Kindle Wi-Fi 已连接并可正常上网）：\n") .. err_str)
+                else
+                    self:showInfo(_("同步检查失败：") .. err_str)
+                end
+            end
             resumeAutoSyncAfterCheckpoint()
             return
         end
@@ -1148,7 +1885,65 @@ function WeReadSync:syncCurrentBook(options)
             resumeAutoSyncAfterCheckpoint()
             return
         end
-        -- Automatic mode still requires an explicit choice whenever progress differs.
+        if automatic then
+            -- 自动模式绝不弹框：
+            -- 1. 本地领先或云端无进度时，静默上传（仅底部小字提示进度）
+            -- 2. 云端领先时，不覆盖云端，仅底部轻提示（需跳转时用手动同步）
+            local is_cloud_missing = snapshot.status == "cloud_missing"
+            local local_ahead = is_cloud_missing or (tonumber(snapshot.delta) or 0) < 0
+            local cloud_pct = tonumber(snapshot.cloud_position_percent or snapshot.cloud_percent)
+            local local_pct = tonumber(snapshot.local_position and snapshot.local_position.percent) or 0
+            if not local_ahead then
+                if options.reason == "reader_ready" or (cloud_pct and cloud_pct >= 1 and local_pct < 1) then
+                    self:showSyncChoiceDialog(snapshot, resumeAutoSyncAfterCheckpoint)
+                    return
+                end
+                if cloud_pct then
+                    self:showBottomHint(string.format(_("↓ 云端已至 %.1f%%"), cloud_pct), 2.5)
+                end
+                resumeAutoSyncAfterCheckpoint()
+                return
+            end
+            local title = tostring(
+                (snapshot.binding and snapshot.binding.title)
+                or (snapshot.file_path and snapshot.file_path:gsub(".*/", ""):gsub("%.[^%.]*$", ""))
+                or snapshot.book_id
+            )
+            if not Cookie.hasLogin(self.settings:getWebCookies()) then
+                self:enqueuePendingUpload(snapshot.book_id, title, snapshot.local_position)
+                resumeAutoSyncAfterCheckpoint()
+                return
+            end
+            if self.uploader and self.uploader.busy then
+                resumeAutoSyncAfterCheckpoint()
+                return
+            end
+            self:showBottomHint(string.format(_("↑ 同步 %.1f%%"), local_pct), 0)
+            local ok_res = pcall(self.sync_manager.resolve, self.sync_manager, self.ui, snapshot, "use_local", function(res)
+                if request_generation ~= (self.sync_generation or 0)
+                    or not self.ui or not self.ui.document
+                    or self.ui.document.file ~= request_path then
+                    self:closeBottomHint()
+                    return
+                end
+                if res and res.action == "uploaded" then
+                    self:removePendingUpload(res.book_id or snapshot.book_id)
+                    self:recordLastSyncedPosition(res.book_id or snapshot.book_id, snapshot.local_position)
+                    self:showBottomHint(string.format(_("✓ 已同步 %.1f%%"), tonumber(res.percent) or local_pct), 2.0)
+                else
+                    self:enqueuePendingUpload(snapshot.book_id, title, snapshot.local_position)
+                    self:showBottomHint(_("! 同步失败，已存离线"), 2.5)
+                end
+                resumeAutoSyncAfterCheckpoint()
+            end)
+            if not ok_res then
+                self:enqueuePendingUpload(snapshot.book_id, title, snapshot.local_position)
+                self:showBottomHint(_("! 同步失败，已存离线"), 2.5)
+                resumeAutoSyncAfterCheckpoint()
+            end
+            return
+        end
+        -- 手动同步仍弹出选择框由用户确认。
         self:showSyncChoiceDialog(snapshot, resumeAutoSyncAfterCheckpoint)
     end
     local ok, inspect_err = pcall(self.sync_manager.inspect, self.sync_manager, self.ui, inspect_done)
@@ -1275,6 +2070,159 @@ function WeReadSync:showUpdateDialog(result)
     UIManager:show(dialog)
 end
 
+local function read_file_size(path)
+    if not path or path == "" then return 0 end
+    local ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs")
+    if ok_lfs and lfs then
+        local size = lfs.attributes(path, "size")
+        if type(size) == "number" and size >= 0 then
+            return size
+        end
+    end
+    local f = io.open(path, "rb")
+    if not f then return 0 end
+    local size = f:seek("end") or 0
+    f:close()
+    return size
+end
+
+local function format_bytes(bytes)
+    bytes = math.max(0, tonumber(bytes) or 0)
+    if bytes >= 1024 * 1024 then
+        return string.format("%.2f MB", bytes / (1024 * 1024))
+    elseif bytes >= 1024 then
+        return string.format("%.1f KB", bytes / 1024)
+    end
+    return string.format("%d B", math.floor(bytes))
+end
+
+-- 下载更新包进度弹窗：每 0.4 秒轮询临时 zip 大小，实时显示百分比进度条。
+function WeReadSync:showDownloadProgressDialog(title, asset_name, dest_path, total_size)
+    total_size = tonumber(total_size) or 0
+    local ok_widgets, CenterContainer, FrameContainer, VerticalGroup, VerticalSpan, TextWidget, ProgressWidget, Blitbuffer, Size =
+        pcall(function()
+            return require("ui/widget/container/centercontainer"),
+                require("ui/widget/container/framecontainer"),
+                require("ui/widget/verticalgroup"),
+                require("ui/widget/verticalspan"),
+                require("ui/widget/textwidget"),
+                require("ui/widget/progresswidget"),
+                require("ffi/blitbuffer"),
+                require("ui/size")
+        end)
+    if not ok_widgets then
+        return self:showBusyDialog(title, _("正在下载 ") .. tostring(asset_name or ""))
+    end
+
+    local closed = false
+    local content_w = math.min(math.floor(Screen:getWidth() * 0.78), Screen:scaleBySize(460))
+    local bar_w = content_w - Screen:scaleBySize(36)
+    local bar_h = Screen:scaleBySize(22)
+
+    local status_text = TextWidget:new{
+        text = total_size > 0
+            and string.format("0%% (%s / %s)", format_bytes(0), format_bytes(total_size))
+            or _("正在连接并下载……"),
+        face = Font:getFace("smallinfofont"),
+        max_width = bar_w,
+    }
+    local bar = ProgressWidget:new{
+        width = bar_w,
+        height = bar_h,
+        percentage = 0,
+        ticks = nil,
+        last = nil,
+    }
+    local dialog = CenterContainer:new{
+        dimen = Screen:getSize(),
+        FrameContainer:new{
+            background = Blitbuffer.COLOR_WHITE,
+            bordersize = Size.border.window,
+            radius = Size.radius.window,
+            padding = Size.padding.large,
+            width = content_w,
+            VerticalGroup:new{
+                align = "center",
+                TextWidget:new{
+                    text = title or _("下载更新包"),
+                    face = Font:getFace("cfont", 22),
+                    max_width = bar_w,
+                },
+                VerticalSpan:new{ width = Size.span.vertical_default },
+                TextWidget:new{
+                    text = tostring(asset_name or ""),
+                    face = Font:getFace("smallinfofont"),
+                    max_width = bar_w,
+                },
+                VerticalSpan:new{ width = Size.span.vertical_default },
+                bar,
+                VerticalSpan:new{ width = Size.span.vertical_default },
+                status_text,
+            },
+        },
+    }
+
+    UIManager:show(dialog)
+
+    local last_pct = -1
+    local last_downloaded = -1
+    local indet_pct = 8
+    local indet_dir = 1
+    local function poll()
+        if closed then return end
+        local downloaded = read_file_size(dest_path)
+        local pct
+        local label
+        if total_size > 0 then
+            pct = math.min(99, math.max(0, math.floor(downloaded * 100 / total_size)))
+            label = string.format("%d%% (%s / %s)", pct, format_bytes(downloaded), format_bytes(total_size))
+        else
+            indet_pct = indet_pct + indet_dir * 12
+            if indet_pct >= 90 then
+                indet_pct = 90
+                indet_dir = -1
+            elseif indet_pct <= 8 then
+                indet_pct = 8
+                indet_dir = 1
+            end
+            pct = indet_pct
+            if downloaded > 0 then
+                label = string.format(_("已下载 %s"), format_bytes(downloaded))
+            else
+                label = _("正在连接并下载……")
+            end
+        end
+        if pct ~= last_pct or downloaded ~= last_downloaded then
+            last_pct = pct
+            last_downloaded = downloaded
+            pcall(bar.setPercentage, bar, pct / 100)
+            pcall(status_text.setText, status_text, label)
+            pcall(UIManager.setDirty, UIManager, dialog, "ui")
+        end
+        UIManager:scheduleIn(0.4, poll)
+    end
+    UIManager:scheduleIn(0.4, poll)
+
+    return {
+        finish = function()
+            if closed then return end
+            closed = true
+            if total_size > 0 then
+                pcall(bar.setPercentage, bar, 1)
+                pcall(status_text.setText, status_text,
+                    string.format("100%% (%s / %s)", format_bytes(total_size), format_bytes(total_size)))
+                pcall(UIManager.setDirty, UIManager, dialog, "ui")
+            end
+            pcall(UIManager.close, UIManager, dialog)
+        end,
+        close = function()
+            if closed then return end
+            closed = true
+            pcall(UIManager.close, UIManager, dialog)
+        end,
+    }
+end
+
 -- 下载 zip 并安装，完成后提示重启 KOReader 生效。
 function WeReadSync:downloadAndInstall(result)
     if not result.download_url or result.download_url == "" then
@@ -1282,9 +2230,15 @@ function WeReadSync:downloadAndInstall(result)
         return
     end
     local dest = self.updater.data_dir .. "/weread-sync-update-" .. result.version .. ".zip"
-    local busy = self:showBusyDialog(_("下载更新包"), _("正在下载 ") .. result.asset_name)
+    local busy = self:showDownloadProgressDialog(_("下载更新包"), result.asset_name, dest, result.asset_size)
     local started, start_err = pcall(self.updater.downloadAsync, self.updater, result.download_url, dest, function(zip_path, err)
-        if busy then busy.close() end
+        if busy then
+            if zip_path and busy.finish then
+                busy.finish()
+            else
+                busy.close()
+            end
+        end
         if not zip_path then
             self:showInfo(_("下载更新包失败：") .. tostring(err))
             return
@@ -1303,6 +2257,7 @@ function WeReadSync:downloadAndInstall(result)
                 end
                 return
             end
+            self.settings:set("pending_restart_notice", tostring(result.version or true))
             self:showRestartPrompt()
         end)
     end)
@@ -1313,34 +2268,44 @@ function WeReadSync:downloadAndInstall(result)
 end
 
 -- 安装成功后提示重启（Lua 模块有缓存，必须重启才生效）。
+function WeReadSync:performKOReaderRestart()
+    local ok, err = pcall(function()
+        if self.ui and self.ui.menu and type(self.ui.menu.exitOrRestart) == "function" then
+            self.ui.menu:exitOrRestart(function()
+                if type(UIManager.restartKOReader) == "function" then
+                    UIManager:restartKOReader()
+                end
+            end)
+        elseif type(UIManager.restartKOReader) == "function" then
+            UIManager:restartKOReader()
+        else
+            local Event = require("ui/event")
+            UIManager:broadcastEvent(Event:new("Restart"))
+        end
+    end)
+    if not ok then
+        logger.warn("weread_sync: restart KOReader failed", tostring(err))
+        self:showInfo(_("自动重启未生效，请手动重启 KOReader。"))
+    end
+end
+
 function WeReadSync:showRestartPrompt()
-    local dialog
-    dialog = ButtonDialog:new{
-        title = _("更新已安装"),
-        buttons = {
-            {
-                {
-                    text = _("立即重启 KOReader"),
-                    callback = function()
-                        UIManager:close(dialog)
-                        UIManager:restartKOReader()
-                    end,
-                },
-            },
-            {
-                {
-                    text = _("稍后重启"),
-                    callback = function() UIManager:close(dialog) end,
-                },
-            },
-        },
-    }
-    dialog:addWidget(require("ui/widget/textwidget"):new{
-        text = _("插件文件已更新，需要重启 KOReader 才能加载新版本。"),
-        face = Font:getFace("infofont"),
-        max_width = Screen:getWidth() - Screen:scaleBySize(140),
+    local message = _("插件文件已更新，需要重启 KOReader 才能加载新版本。")
+    if type(UIManager.askForRestart) == "function" then
+        local ok = pcall(UIManager.askForRestart, UIManager, message)
+        if ok then return end
+    end
+    local ConfirmBox = require("ui/widget/confirmbox")
+    UIManager:show(ConfirmBox:new{
+        text = message,
+        ok_text = _("立即重启 KOReader"),
+        cancel_text = _("稍后重启"),
+        ok_callback = function()
+            UIManager:nextTick(function()
+                self:performKOReaderRestart()
+            end)
+        end,
     })
-    UIManager:show(dialog)
 end
 
 -- 从 .bak 回滚到上一版本。
@@ -1350,6 +2315,7 @@ function WeReadSync:rollbackUpdate()
         self:showInfo(_("回滚失败：") .. tostring(err))
         return
     end
+    self.settings:set("pending_restart_notice", "rollback")
     self:showRestartPrompt()
 end
 
@@ -1375,10 +2341,6 @@ function WeReadSync:addToMainMenu(menu_items)
                 callback = function() self:rollbackUpdate() end,
             },
             {
-                text = _("手动设置 Skill API Key"),
-                callback = function() self:configureApiKey() end,
-            },
-            {
                 text = _("取消扫码连接"),
                 callback = function()
                     self.qr_login:cancel()
@@ -1394,23 +2356,69 @@ function WeReadSync:addToMainMenu(menu_items)
                 callback = function() self:syncCurrentBook() end,
             },
             {
-                text = _("自动检查并提示同步"),
-                checked_func = function() return self.settings:get("auto_sync", false) == true end,
-                callback = function()
-                    local enabled = not (self.settings:get("auto_sync", false) == true)
-                    self.settings:set("auto_sync", enabled)
-                    self.auto_sync:setEnabled(enabled)
-                    if enabled then
-                        self:onReaderReady()
-                        self:showInfo(_("自动检查已开启：打开书籍时检查；阅读期间每 8 次翻页并空闲后检查。进度冲突仍由你选择。"))
-                    else
-                        self:showInfo(_("自动检查已关闭。"))
-                    end
-                end,
+                text = _("补传离线进度"),
+                callback = function() self:checkPendingUploads(true) end,
+            },
+            {
+                text = _("自动同步"),
+                sub_item_table = {
+                    {
+                        text = _("关闭（仅手动同步）"),
+                        checked_func = function()
+                            return self:getAutoSyncMode() == "off"
+                        end,
+                        callback = function()
+                            self:setAutoSyncMode("off")
+                        end,
+                    },
+                    {
+                        text = _("省电（20 页 / 30 秒空闲 / 5 分钟冷却）"),
+                        checked_func = function()
+                            return self:getAutoSyncMode() == "conservative"
+                        end,
+                        callback = function()
+                            self:setAutoSyncMode("conservative")
+                        end,
+                    },
+                    {
+                        text = _("标准（8 页 / 20 秒空闲 / 3 分钟冷却）"),
+                        checked_func = function()
+                            return self:getAutoSyncMode() == "standard"
+                        end,
+                        callback = function()
+                            self:setAutoSyncMode("standard")
+                        end,
+                    },
+                    {
+                        text = _("积极（3 页 / 10 秒空闲 / 1 分钟冷却）"),
+                        checked_func = function()
+                            return self:getAutoSyncMode() == "active"
+                        end,
+                        callback = function()
+                            self:setAutoSyncMode("active")
+                        end,
+                    },
+                },
             },
             {
                 text = _("解除当前书籍绑定"),
                 callback = function() self:unbindCurrentBook() end,
+            },
+            {
+                text_func = function() return self:lastSyncText() end,
+                callback = function() self:showInfo(self:lastSyncText()) end,
+            },
+            {
+                text = _("诊断日志（写入 KOReader 日志）"),
+                checked_func = function()
+                    return self.settings:get("diag_log", false) == true
+                end,
+                callback = function()
+                    local on = self.settings:get("diag_log", false) == true
+                    self.settings:set("diag_log", not on)
+                    self:showInfo(not on and _("诊断日志已开启，同步时记录原始字段。")
+                        or _("诊断日志已关闭。"))
+                end,
             },
             {
                 text = _("查看当前本地进度"),

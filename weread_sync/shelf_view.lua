@@ -1,29 +1,22 @@
 -- 书架视图：双标签页（本地书架 / 微信读书书架），搜索融入各自书架。
 --
--- 本地书架列出 KOReader 阅读历史里的本地书，用封面网格展示，
--- 顶部搜索框按书名/作者本地过滤（不发网络请求）；
--- 微信读书书架用封面网格展示云端书（仅展示，已关联的带角标），
--- 顶部搜索框只在本账号书架内按书名/作者过滤（不发书城搜索请求）。
---
--- 所有业务动作（详情、关联、同步）都回传给 host（WeReadSync 实例），
--- 本视图只负责组织数据与渲染，不复制业务逻辑。
+-- 本地书架与微信读书书架共用同一套极简白底画廊 UI（ShelfMenu），
+-- 所有业务动作（详情、关联、同步、缓存、搜索、分页）保持原有逻辑不变。
 
 local Blitbuffer = require("ffi/blitbuffer")
 local Button = require("ui/widget/button")
-local CenterContainer = require("ui/widget/container/centercontainer")
 local Device = require("device")
-local Font = require("ui/font")
 local FrameContainer = require("ui/widget/container/framecontainer")
 local Geom = require("ui/geometry")
+local GestureRange = require("ui/gesturerange")
+local InputContainer = require("ui/widget/container/inputcontainer")
 local HorizontalGroup = require("ui/widget/horizontalgroup")
 local HorizontalSpan = require("ui/widget/horizontalspan")
-local InputText = require("ui/widget/inputtext")
+local InputDialog = require("ui/widget/inputdialog")
 local Size = require("ui/size")
-local TextWidget = require("ui/widget/textwidget")
 local UIManager = require("ui/uimanager")
 local VerticalGroup = require("ui/widget/verticalgroup")
 local VerticalSpan = require("ui/widget/verticalspan")
-local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local Screen = Device.screen
 local _ = require("gettext")
 local logger = require("logger")
@@ -32,20 +25,31 @@ local ShelfMenu = require("weread_sync/shelf_menu")
 local LocalShelf = require("weread_sync/local_shelf")
 local ShelfBooks = require("weread_sync/shelf_books")
 local CoverCache = require("weread_sync/cover_cache")
+local ShelfCache = require("weread_sync/shelf_cache")
 
-local ShelfView = WidgetContainer:extend{
+local ShelfView = InputContainer:extend{
     name = "weread_sync_shelf",
+    covers_fullscreen = true,
     tab = "local", -- "local" | "cloud"
 }
 
-local TAB_HEIGHT = function() return Screen:scaleBySize(44) end
--- 搜索条 FrameContainer 的实际占位高度，须与 buildSearchBar 保持一致。
--- init 用它扣减 menu 高度，否则外层 VerticalGroup 会超出屏幕，导致
--- 最后一行封面与底部翻页栏被裁掉。
-local SEARCH_HEIGHT = function()
-    local bar_h = Screen:scaleBySize(44)
-    local pad = Screen:scaleBySize(6)
-    return bar_h + 2 * pad + Screen:scaleBySize(6)
+local function dividerHeight()
+    return math.max(1, Size.line.thin or 1)
+end
+
+local function topMarginHeight()
+    return Screen:scaleBySize(14)
+end
+
+local function tabBarHeight()
+    return topMarginHeight() + Screen:scaleBySize(42) + Screen:scaleBySize(3) + dividerHeight()
+end
+
+-- 搜索条参考高度（实际渲染时会以 getSize().h 动态测量为准，避免底部页码被裁切）。
+local function searchBarHeight()
+    local bar_h = Screen:scaleBySize(40)
+    local pad_v = Screen:scaleBySize(6)
+    return bar_h + 2 * pad_v
 end
 
 -- ---------------------------------------------------------------------------
@@ -54,6 +58,7 @@ end
 local function linkedBookIds(settings)
     local ids = {}
     local bindings = settings and settings:get("book_bindings", {}) or {}
+    if type(bindings) ~= "table" then return ids end
     for _, binding in pairs(bindings) do
         if type(binding) == "table" and tostring(binding.book_id or "") ~= "" then
             ids[tostring(binding.book_id)] = true
@@ -62,85 +67,144 @@ local function linkedBookIds(settings)
     return ids
 end
 
+local function linkedFileByBookId(settings)
+    local map = {}
+    local bindings = settings and settings:get("book_bindings", {}) or {}
+    if type(bindings) ~= "table" then return map end
+    for file_path, binding in pairs(bindings) do
+        if type(file_path) == "string" and file_path ~= ""
+            and type(binding) == "table" and tostring(binding.book_id or "") ~= "" then
+            map[tostring(binding.book_id)] = file_path
+        end
+    end
+    return map
+end
+
+local function makeDivider(width, color)
+    return FrameContainer:new{
+        dimen = Geom:new{ w = width, h = dividerHeight() },
+        padding = 0,
+        margin = 0,
+        bordersize = 0,
+        background = color or Blitbuffer.COLOR_LIGHT_GRAY,
+        VerticalSpan:new{ width = dividerHeight() },
+    }
+end
+
 -- ---------------------------------------------------------------------------
 -- 生命周期
 -- ---------------------------------------------------------------------------
 function ShelfView:init()
     local host = self.host
-    self.settings = host.settings
-    self.api = host.api
+    self.settings = host and host.settings or nil
+    self.api = host and host.api or nil
     self.closed = false
     self.cloud_books = nil
     self.cloud_error = nil
     self.cloud_busy = nil
     self.local_keyword = nil
     self.cloud_keyword = nil
+    self.pending_covers = {}
 
     local screen_w = Screen:getWidth()
     local screen_h = Screen:getHeight()
-    local tab_h = TAB_HEIGHT()
-    local search_h = SEARCH_HEIGHT()
-    self.menu_w = screen_w
-    -- 顶部 tab 栏 + 搜索条都占位，menu 高度必须把两者都扣掉，
-    -- 否则网格最后一行和底部翻页栏会被挤出屏幕。
-    self.menu_h = screen_h - tab_h - search_h
+    self.tab = "local"
     self.dimen = Geom:new{ x = 0, y = 0, w = screen_w, h = screen_h }
 
+    local tab_bar = self:buildTabBar()
+    local search_bar = self:buildSearchBar()
+    local real_top_h = tabBarHeight() + searchBarHeight()
+    local ok_th, th = pcall(function() return tab_bar:getSize().h end)
+    local ok_sh, sh = pcall(function() return search_bar:getSize().h end)
+    if ok_th and ok_sh and tonumber(th) and tonumber(sh) then
+        real_top_h = th + sh
+    end
+    self.menu_w = screen_w
+    self.menu_h = math.max(Screen:scaleBySize(200), screen_h - real_top_h)
+
     self.menu = ShelfMenu:new{
+        show_parent = self,
         covers_fullscreen = false,
+        is_popout = false,
+        no_title = true,
+        title = "",
         width = self.menu_w,
         height = self.menu_h,
         close_callback = function() self:closeView() end,
         onMenuSelect = function(menu, book)
             self:openCloudBook(book)
         end,
+        on_page_change = function(page, page_num)
+            self:onShelfPageChanged(page, page_num)
+        end,
     }
 
-    -- 顶部区域只创建一次并长期复用。此前每次搜索都整块重建 self[1]，
-    -- 旧的 InputText 连同它弹出的软键盘残留于 UIManager 栈顶，吞掉后续
-    -- 所有触摸事件（翻页/点书/清除都点不动，表现为「卡死」）。
-    self.tab_buttons = {}
-    local tab_bar = self:buildTabBar()
-    local search_bar = self:buildSearchBar()
     self[1] = VerticalGroup:new{
         tab_bar,
         search_bar,
         self.menu,
     }
 
-    -- 默认进入本地书架。
-    self:switchTab("local")
+    -- 顶部边缘下滑手势：不关闭当前书架（本地/微信读书通用），直接叠加弹出 KOReader 顶部菜单栏。
+    local top_swipe_h = math.max(Screen:scaleBySize(120), math.floor(screen_h * 0.14))
+    self.top_swipe_range = Geom:new{ x = 0, y = 0, w = screen_w, h = top_swipe_h }
+    self.ges_events = self.ges_events or {}
+    self.ges_events.ShelfTopSwipe = {
+        GestureRange:new{
+            ges = "swipe",
+            range = self.top_swipe_range,
+        },
+    }
+
+    -- 默认进入本地书架（init 内已构建 top bar，避免重复 rebuild）。
+    self:showLocalShelf()
 end
 
--- 收起软键盘并让输入框失焦。搜索/关闭时调用，防止键盘 widget 残留在
--- UIManager 栈顶拦截翻页、点书、清除等所有触摸事件。
-function ShelfView:dismissKeyboard()
-    if not self.search_input then return end
-    pcall(function()
-        if self.search_input:isKeyboardVisible() then
-            self.search_input:onCloseKeyboard()
-        end
-    end)
-    pcall(function() self.search_input:unfocus() end)
+function ShelfView:openKOReaderMenu()
+    local ui = self.host and self.host.ui or nil
+    if ui and ui.menu and type(ui.menu.onShowMenu) == "function" then
+        local ok = pcall(ui.menu.onShowMenu, ui.menu)
+        if ok then return true end
+    end
+    local ok_ev, Event = pcall(require, "ui/event")
+    if ok_ev and Event then
+        UIManager:broadcastEvent(Event:new("ShowMenu"))
+        return true
+    end
+    return false
+end
+
+function ShelfView:onShelfTopSwipe(_, ges)
+    if not ges or ges.direction ~= "south" then
+        return false
+    end
+    return self:openKOReaderMenu()
+end
+
+function ShelfView:onShowMenu()
+    return self:openKOReaderMenu()
 end
 
 function ShelfView:closeView()
     if self.closed then return end
     self.closed = true
-    self:dismissKeyboard()
+    self.pending_covers = {}
     self:clearCloudBusy()
     UIManager:close(self)
 end
 
 function ShelfView:onCloseWidget()
     self.closed = true
-    self:dismissKeyboard()
+    self.pending_covers = {}
     self:clearCloudBusy()
+    if self.host and self.host.active_shelf_view == self then
+        self.host.active_shelf_view = nil
+    end
     UIManager:setDirty(nil, function() return "partial", self.dimen end)
 end
 
 -- ---------------------------------------------------------------------------
--- Tab 栏
+-- 极简顶部 Tab 栏
 -- ---------------------------------------------------------------------------
 local function tabLabel(tab)
     if tab == "local" then return _("本地书架") end
@@ -149,51 +213,72 @@ end
 
 function ShelfView:buildTabBar()
     local screen_w = Screen:getWidth()
-    local tab_h = TAB_HEIGHT()
+    local row_h = Screen:scaleBySize(42)
+    local underline_h = Screen:scaleBySize(3)
     local tab_w = math.floor(screen_w / 2)
     local group = HorizontalGroup:new{}
     local tabs = { "local", "cloud" }
-    self.tab_buttons = {}
     for _, tab in ipairs(tabs) do
         local active = self.tab == tab
-        local button = Button:new{
-            text = (active and "▸ " or "   ") .. tabLabel(tab),
+        local btn = Button:new{
+            text = tabLabel(tab),
             width = tab_w,
-            height = tab_h,
+            height = row_h,
             bordersize = 0,
             margin = 0,
+            text_font_face = "infofont",
+            text_font_size = 18,
+            text_font_bold = active,
+            fgcolor = active and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_DARK_GRAY,
             show_parent = self,
             callback = function() self:switchTab(tab) end,
         }
-        self.tab_buttons[tab] = button
-        group[#group + 1] = button
+        local underline = FrameContainer:new{
+            dimen = Geom:new{ w = tab_w, h = underline_h },
+            padding = 0,
+            margin = 0,
+            bordersize = 0,
+            background = active and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_WHITE,
+            VerticalSpan:new{ width = underline_h },
+        }
+        group[#group + 1] = VerticalGroup:new{ btn, underline }
     end
+    local top_margin = topMarginHeight()
     return FrameContainer:new{
-        dimen = Geom:new{ w = screen_w, h = tab_h },
+        dimen = Geom:new{ w = screen_w, h = top_margin + row_h + underline_h + dividerHeight() },
         padding = 0,
+        margin = 0,
         bordersize = 0,
         background = Blitbuffer.COLOR_WHITE,
-        group,
+        VerticalGroup:new{
+            VerticalSpan:new{ width = top_margin },
+            group,
+            makeDivider(screen_w, Blitbuffer.COLOR_BLACK),
+        },
     }
 end
 
--- 只更新顶部区域的文字状态（tab 高亮、搜索框内容、按钮文案），绝不重建
--- widget。软键盘与输入焦点因此不会被打断，也不会残留旧的 InputText。
-function ShelfView:refreshTopBar()
-    for tab, button in pairs(self.tab_buttons or {}) do
-        local active = self.tab == tab
-        pcall(button.setText, button, (active and "▸ " or "   ") .. tabLabel(tab))
+function ShelfView:rebuildTopBar()
+    if self.closed or not self.menu then return end
+    local tab_bar = self:buildTabBar()
+    local search_bar = self:buildSearchBar()
+    local ok_th, th = pcall(function() return tab_bar:getSize().h end)
+    local ok_sh, sh = pcall(function() return search_bar:getSize().h end)
+    if ok_th and ok_sh and tonumber(th) and tonumber(sh) then
+        local screen_h = Screen:getHeight()
+        local new_h = math.max(Screen:scaleBySize(200), screen_h - th - sh)
+        if new_h ~= self.menu_h then
+            self.menu_h = new_h
+            self.menu.height = new_h
+            if self.menu.dimen then self.menu.dimen.h = new_h end
+        end
     end
-    local keyword = self.tab == "local" and self.local_keyword or self.cloud_keyword
-    if self.search_action_btn then
-        local has_keyword = keyword and keyword ~= ""
-        pcall(self.search_action_btn.setText, self.search_action_btn,
-            has_keyword and _("清除") or _("搜索"))
-    end
-    if self.search_input then
-        -- 同步输入框里的文字（例如切 tab、清除关键词后）。
-        pcall(self.search_input.setText, self.search_input, keyword or "")
-    end
+    local group = VerticalGroup:new{
+        tab_bar,
+        search_bar,
+        self.menu,
+    }
+    self[1] = group
     UIManager:setDirty(self, function() return "ui", self.dimen end)
 end
 
@@ -201,30 +286,26 @@ end
 -- Tab 切换
 -- ---------------------------------------------------------------------------
 function ShelfView:switchTab(tab)
-    if self.closed then return end
-    self:dismissKeyboard()
+    if self.closed or not self.menu then return end
     self.tab = tab
     if tab == "local" then
-        self.menu.title = _("本地书架")
         self:showLocalShelf()
     else
-        self.menu.title = _("微信读书书架")
         if self.cloud_keyword then
-            -- 微信读书书架搜索：只在「本账号书架」里按书名/作者过滤，
-            -- 不请求整个书城，因此结果始终保留 bookId、可直接打开详情。
             self:runCloudSearch(self.cloud_keyword)
         else
             self:showCloudShelf()
         end
     end
-    self:refreshTopBar()
+    self:rebuildTopBar()
 end
 
 -- ---------------------------------------------------------------------------
 -- 本地书架
 -- ---------------------------------------------------------------------------
 function ShelfView:showLocalShelf()
-    local books = LocalShelf.enumerate(self.settings)
+    local ok, books = pcall(LocalShelf.enumerate, self.settings)
+    if not ok or type(books) ~= "table" then books = {} end
     if #books == 0 then
         self.menu:showList({
             { text = _("还没有本地阅读记录"), select_enabled = false, dim = true },
@@ -232,25 +313,24 @@ function ShelfView:showLocalShelf()
         })
         return
     end
-    -- 顶部搜索框只过滤本地书（书名/作者），不发网络请求。
     books = ShelfBooks.filterLocal(books, self.local_keyword)
     if #books == 0 then
         self.menu:showList({
             { text = string.format(_("没有找到与「%s」匹配的本地书"), tostring(self.local_keyword or "")), select_enabled = false, dim = true },
-            { text = _("轻触上方搜索框可清除关键词"), select_enabled = false, dim = true },
+            { text = _("轻触上方「清除」可恢复全部书架"), select_enabled = false, dim = true },
         })
         return
     end
-    -- 本地书架同样用封面网格展示；已关联的书复用云端封面缓存
-    --（同一 book_id 只存一份缩略图，本地与云端共用）。
-    ShelfBooks.decorateLocal(books)
+    pcall(ShelfBooks.decorateLocal, books)
     self.menu:showGrid(books, function(menu, book)
         self:openLocalBook(book)
     end)
-    self:requestCovers(books, "local")
+    self:fillLocalFallbackCovers(books, 1, math.min(#books, 12))
+    self:requestCovers(books, "local", 1, math.min(#books, 24))
 end
 
 function ShelfView:openLocalBook(book)
+    if not book then return end
     if book.linked then
         self:callHost("showLocalBookMenu", book)
     else
@@ -266,12 +346,31 @@ function ShelfView:showCloudShelf()
         self:renderCloudShelf(self.cloud_books)
         return
     end
+    local ok_cache, cached = pcall(ShelfCache.load)
+    if ok_cache and cached and type(cached.books) == "table" and #cached.books > 0 then
+        self.cloud_books = cached
+        self:renderCloudShelf(cached)
+        if not self.cloud_loading and self.api and type(self.api.getShelfAsync) == "function" then
+            self.cloud_loading = true
+            local started = pcall(self.api.getShelfAsync, self.api, function(shelf, _err)
+                self.cloud_loading = false
+                if shelf then
+                    pcall(ShelfCache.save, shelf)
+                    self.cloud_books = shelf
+                    if not self.closed and self.tab == "cloud" and not self.cloud_keyword then
+                        self:renderCloudShelf(shelf)
+                    end
+                end
+            end)
+            if not started then self.cloud_loading = false end
+        end
+        return
+    end
     self.menu:showList({
         { text = _("正在获取微信读书书架……"), select_enabled = false, dim = true },
     })
-    if self.cloud_loading then return end
+    if self.cloud_loading or not self.api or type(self.api.getShelfAsync) ~= "function" then return end
     self.cloud_loading = true
-    -- 首次拉取云端书架耗时较长：弹一个带动画的进度条，避免用户误以为卡住。
     self:showCloudBusy()
 
     local started, start_err = pcall(self.api.getShelfAsync, self.api, function(shelf, err)
@@ -295,6 +394,7 @@ function ShelfView:showCloudShelf()
         end
         self.cloud_error = nil
         self.cloud_books = shelf
+        pcall(ShelfCache.save, shelf)
         self:renderCloudShelf(shelf)
     end)
     if not started then
@@ -304,11 +404,77 @@ function ShelfView:showCloudShelf()
     end
 end
 
--- 云端书架加载进度条（复用 host 的带动画进度条，失败/关闭时自动收起）。
+-- 绑定/解除绑定后由宿主调用：本地书架正在显示时立即重建列表，
+-- 避免「已关联/未关联」标签停留在绑定前的快照上。
+function ShelfView:refreshLocalShelfIfVisible()
+    if self.closed or self.tab ~= "local" then return false end
+    self:showLocalShelf()
+    return true
+end
+
+function ShelfView:refreshCurrentShelf()
+    if self.closed then return end
+    if self.tab == "local" then
+        self:showLocalShelf()
+        self:rebuildTopBar()
+        self:callHost("showInfo", _("已刷新本地书架。"))
+        return
+    end
+    self:refreshCloudShelf()
+end
+
+function ShelfView:refreshCloudShelf()
+    if self.closed then return end
+    if self.cloud_loading then
+        self:callHost("showInfo", _("正在刷新微信读书书架，请稍候……"))
+        return
+    end
+    if not self.api or type(self.api.getShelfAsync) ~= "function" then
+        self:callHost("showInfo", _("当前无法刷新微信读书书架。"))
+        return
+    end
+    local ok_net, NetworkMgr = pcall(require, "ui/network/manager")
+    if ok_net and NetworkMgr and type(NetworkMgr.isOnline) == "function" then
+        local ok_on, online = pcall(NetworkMgr.isOnline, NetworkMgr)
+        if ok_on and not online then
+            self:callHost("showInfo", _("当前未连接网络，已保留本地缓存的书架。"))
+            return
+        end
+    end
+    self.cloud_loading = true
+    self:showCloudBusy()
+    local started, start_err = pcall(self.api.getShelfAsync, self.api, function(shelf, err)
+        self.cloud_loading = false
+        self:clearCloudBusy()
+        if self.closed then return end
+        if not shelf then
+            self.cloud_error = err
+            self:callHost("showInfo", _("刷新微信读书书架失败（已保留现有书架）：") .. tostring(err or ""))
+            return
+        end
+        self.cloud_error = nil
+        self.cloud_books = shelf
+        pcall(ShelfCache.save, shelf)
+        if self.tab == "cloud" then
+            if self.cloud_keyword and self.cloud_keyword ~= "" then
+                self:renderCloudFilter(self.cloud_keyword)
+            else
+                self:renderCloudShelf(shelf)
+            end
+        end
+        local count = (type(shelf.books) == "table") and #shelf.books or 0
+        self:callHost("showInfo", string.format(_("已重新拉取微信读书书架（共 %d 本）。"), count))
+    end)
+    if not started then
+        self.cloud_loading = false
+        self:clearCloudBusy()
+        logger.warn("weread_sync: shelf view cloud refresh failed to start", tostring(start_err))
+        self:callHost("showInfo", _("无法启动书架刷新：") .. tostring(start_err))
+    end
+end
+
 function ShelfView:showCloudBusy()
-    -- 先关掉可能残留的上一个进度框，避免多个模态框叠加在栈顶吞掉触摸
-    -- （表现为书架「停在第一页、翻页/点书都没反应」）。
-    self:clearCloudBusy()
+    self.cloud_busy = nil
     if self.host and type(self.host.showBusyDialog) == "function" then
         local ok, busy = pcall(self.host.showBusyDialog, self.host,
             _("正在获取书架"), _("正在读取微信读书书架，请稍候……"))
@@ -324,7 +490,7 @@ function ShelfView:clearCloudBusy()
 end
 
 function ShelfView:renderCloudShelf(shelf)
-    local books = ShelfBooks.prepare(shelf.books or {})
+    local books = ShelfBooks.prepare((shelf and shelf.books) or {})
     if #books == 0 then
         self.menu:showList({
             { text = _("微信读书书架没有可显示的电子书"), select_enabled = false, dim = true },
@@ -338,101 +504,258 @@ function ShelfView:renderCloudShelf(shelf)
     self.menu:showGrid(books, function(menu, book)
         self:openCloudBook(book)
     end)
-    self:requestCovers(books, "cloud", math.min(#books, 24))
+    self:fillLocalFallbackCovers(books, 1, math.min(#books, 12))
+    self:requestCovers(books, "cloud", 1, math.min(#books, 24))
 end
 
 function ShelfView:openCloudBook(book)
+    if not book then return end
     self:callHost("showBookDetails", book)
 end
 
-function ShelfView:requestCovers(books, tab, limit)
-    local records = ShelfBooks.missingCoverRecords(books, 1, limit or #books)
+function ShelfView:onShelfPageChanged(page, page_num)
+    if self.closed or not self.menu or self.menu.view_mode ~= "grid" then return end
+    local books = self.menu.item_table
+    if type(books) ~= "table" or #books == 0 then return end
+    local page_size = self.menu.grid_page_size or 9
+    local first_idx = (page - 1) * page_size + 1
+    local last_idx = math.min(#books, page * page_size)
+    if first_idx <= last_idx then
+        self:fillLocalFallbackCovers(books, first_idx, last_idx)
+        self:requestCovers(books, self.tab, first_idx, last_idx)
+    end
+end
+
+function ShelfView:fillLocalFallbackCovers(books, first_index, last_index)
+    if type(books) ~= "table" or #books == 0 then return false end
+    local file_map = linkedFileByBookId(self.settings)
+    local updated = false
+    for idx = first_index or 1, math.min(#books, last_index or #books) do
+        local book = books[idx]
+        if book and not book.cover_path and not book.local_cover_attempted then
+            local file_path = book.file_path
+            if (not file_path or file_path == "") and book.book_id then
+                file_path = file_map[tostring(book.book_id)]
+            end
+            if file_path and file_path ~= "" then
+                -- Prefer extracting immediately when cloud has no cover URL,
+                -- or after a cloud download already completed without a cover.
+                if (not book.cover_url and not book.raw_cover_url) or book.cover_loaded then
+                    book.local_cover_attempted = true
+                    local key = (book.book_id and tostring(book.book_id) ~= "" and tostring(book.book_id))
+                        or book.local_cover_key
+                        or CoverCache.keyForLocalFile(file_path)
+                    if key then
+                        local ok, path = pcall(CoverCache.extractLocalCover, CoverCache, key, file_path)
+                        if ok and path then
+                            book.cover_path = path
+                            book.cover_loaded = true
+                            updated = true
+                        end
+                    end
+                end
+            end
+        end
+    end
+    if updated and self.menu and self.menu.view_mode == "grid" then
+        self.menu:updateItems()
+    end
+    return updated
+end
+
+function ShelfView:requestCovers(books, tab, first_index, last_index)
+    local raw_records = ShelfBooks.missingCoverRecords(books, first_index or 1, last_index or #books)
+    if #raw_records == 0 then return end
+
+    local records = {}
+    for _, record in ipairs(raw_records) do
+        local id = tostring(record.book_id)
+        if not self.pending_covers[id] then
+            self.pending_covers[id] = true
+            records[#records + 1] = record
+        end
+    end
     if #records == 0 then return end
+
     local by_id = {}
     for _, book in ipairs(books) do by_id[tostring(book.book_id)] = book end
     local started, start_err = pcall(CoverCache.downloadAsync, CoverCache, records, function(paths)
-        if self.closed then return end
         for _, record in ipairs(records) do
-            local book = by_id[tostring(record.book_id)]
+            self.pending_covers[tostring(record.book_id)] = nil
+        end
+        if self.closed then return end
+        local updated = false
+        for _, record in ipairs(records) do
+            local id = tostring(record.book_id)
+            local book = by_id[id]
             if book then
                 book.cover_loaded = true
-                book.cover_path = paths and paths[tostring(record.book_id)] or book.cover_path
+                local new_path = paths and paths[id]
+                if new_path and new_path ~= book.cover_path then
+                    book.cover_path = new_path
+                    updated = true
+                end
             end
         end
-        if self.tab == tab then self.menu:updateItems() end
+        if self.tab == tab and self.menu and self.menu.view_mode == "grid" then
+            local local_updated = self:fillLocalFallbackCovers(books, first_index, last_index)
+            if updated and not local_updated then
+                self.menu:updateItems()
+            end
+        end
     end)
     if not started then
+        for _, record in ipairs(records) do
+            self.pending_covers[tostring(record.book_id)] = nil
+        end
         logger.warn("weread_sync: shelf view cover download failed to start", tostring(start_err))
     end
 end
 
 -- ---------------------------------------------------------------------------
--- 搜索条（融入各自书架）
+-- 极简搜索条（原生 InputDialog 弹窗输入，规避内嵌 InputText 卡死）
 -- ---------------------------------------------------------------------------
 function ShelfView:buildSearchBar()
     local screen_w = Screen:getWidth()
-    local bar_h = Screen:scaleBySize(44)
-    local pad = Screen:scaleBySize(6)
-    local gap = Screen:scaleBySize(8)
-    local btn_w = Screen:scaleBySize(96)
-    local input_w = screen_w - btn_w - gap - 2 * pad - Screen:scaleBySize(10)
+    local bar_h = Screen:scaleBySize(40)
+    local pad_h = Screen:scaleBySize(12)
+    local pad_v = Screen:scaleBySize(6)
+    local gap = Screen:scaleBySize(6)
+    local btn_w = Screen:scaleBySize(60)
+    local refresh_w = Screen:scaleBySize(60)
+    local close_w = Screen:scaleBySize(34)
+    local input_w = math.max(Screen:scaleBySize(96), screen_w - btn_w - refresh_w - close_w - 3 * gap - 2 * pad_h)
 
     local keyword = self.tab == "local" and self.local_keyword or self.cloud_keyword
     local placeholder = self.tab == "local" and _("搜索本地书架") or _("搜索微信读书书架")
+    local has_keyword = keyword and keyword ~= ""
+    local display_text = has_keyword and string.format(_("搜索：%s"), keyword) or placeholder
 
-    self.search_input = InputText:new{
-        parent = self,
-        text = keyword or "",
-        hint = placeholder,
+    local search_box_btn = Button:new{
+        text = display_text,
         width = input_w,
         height = bar_h,
+        bordersize = Size.border.thin or 1,
+        color = Blitbuffer.COLOR_LIGHT_GRAY,
         margin = 0,
-        padding = 0,
-        face = Font:getFace("smallinfofont"),
-        enter_callback = function()
-            -- 搜索前先收起软键盘，避免它残留在栈顶吞掉后续触摸。
-            self:dismissKeyboard()
-            self:runSearch(self.search_input:getText())
+        padding_h = Screen:scaleBySize(10),
+        text_font_face = "smallinfofont",
+        fgcolor = has_keyword and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_DARK_GRAY,
+        align = "left",
+        show_parent = self,
+        callback = function()
+            self:openSearchDialog()
         end,
     }
-    self.search_input:unfocus()
 
     local action_btn = Button:new{
-        text = (keyword and keyword ~= "") and _("清除") or _("搜索"),
+        text = has_keyword and _("清除") or _("搜索"),
         width = btn_w,
         height = bar_h,
-        bordersize = 0,
+        bordersize = Size.border.thin or 1,
+        color = Blitbuffer.COLOR_LIGHT_GRAY,
         margin = 0,
+        text_font_face = "smallinfofont",
+        fgcolor = Blitbuffer.COLOR_BLACK,
         show_parent = self,
-        -- 回调读实时状态，不捕获建栏那一刻的 has_keyword（那样搜索后按钮
-        -- 文案会永远停在「清除」，清除/取消因此失效并卡在结果页）。
         callback = function()
-            self:dismissKeyboard()
-            local current = self.tab == "local" and self.local_keyword or self.cloud_keyword
-            if current and current ~= "" then
+            if has_keyword then
                 self:clearSearch()
             else
-                self:runSearch(self.search_input:getText())
+                self:openSearchDialog()
             end
         end,
     }
-    self.search_action_btn = action_btn
 
-    return FrameContainer:new{
-        dimen = Geom:new{ w = screen_w, h = bar_h + 2 * pad + Screen:scaleBySize(6) },
-        padding = pad,
+    local row = FrameContainer:new{
+        dimen = Geom:new{ w = screen_w, h = bar_h + 2 * pad_v },
+        padding_h = pad_h,
+        padding_v = pad_v,
+        margin = 0,
         bordersize = 0,
-        background = Blitbuffer.COLOR_LIGHT_GRAY,
+        background = Blitbuffer.COLOR_WHITE,
         HorizontalGroup:new{
             align = "center",
-            self.search_input,
+            search_box_btn,
             HorizontalSpan:new{ width = gap },
             action_btn,
+            HorizontalSpan:new{ width = gap },
+            Button:new{
+                text = _("刷新"),
+                width = refresh_w,
+                height = bar_h,
+                bordersize = Size.border.thin or 1,
+                color = Blitbuffer.COLOR_LIGHT_GRAY,
+                margin = 0,
+                text_font_face = "smallinfofont",
+                fgcolor = Blitbuffer.COLOR_BLACK,
+                show_parent = self,
+                callback = function()
+                    self:refreshCurrentShelf()
+                end,
+            },
+            HorizontalSpan:new{ width = gap },
+            Button:new{
+                text = "×",
+                width = close_w,
+                height = bar_h,
+                bordersize = 0,
+                margin = 0,
+                text_font_face = "infofont",
+                text_font_size = 22,
+                fgcolor = Blitbuffer.COLOR_DARK_GRAY,
+                show_parent = self,
+                callback = function()
+                    self:closeView()
+                end,
+            },
         },
     }
+
+    return row
+end
+
+function ShelfView:openSearchDialog()
+    if self.closed then return end
+    local current_keyword = self.tab == "local" and self.local_keyword or self.cloud_keyword
+    local title = self.tab == "local" and _("搜索本地书架") or _("搜索微信读书书架")
+    local dialog
+    dialog = InputDialog:new{
+        title = title,
+        input = current_keyword or "",
+        input_hint = _("输入书名或作者"),
+        buttons = {{
+            {
+                text = _("取消"),
+                id = "close",
+                callback = function()
+                    UIManager:close(dialog)
+                end,
+            },
+            {
+                text = _("清除"),
+                callback = function()
+                    UIManager:close(dialog)
+                    self:clearSearch()
+                end,
+            },
+            {
+                text = _("搜索"),
+                is_enter_default = true,
+                callback = function()
+                    local text = dialog:getInputText()
+                    UIManager:close(dialog)
+                    self:runSearch(text)
+                end,
+            },
+        }},
+    }
+    UIManager:show(dialog)
+    if dialog.onShowKeyboard then dialog:onShowKeyboard() end
 end
 
 function ShelfView:clearSearch()
+    if self.closed then return end
     if self.tab == "local" then
         self.local_keyword = nil
         self:showLocalShelf()
@@ -440,13 +763,19 @@ function ShelfView:clearSearch()
         self.cloud_keyword = nil
         self:showCloudShelf()
     end
-    self:refreshTopBar()
+    self:rebuildTopBar()
 end
 
 function ShelfView:runSearch(keyword)
+    if self.closed then return end
     keyword = tostring(keyword or ""):gsub("^%s+", ""):gsub("%s+$", "")
     if keyword == "" then
-        self:callHost("showInfo", _("请输入要搜索的书名或作者"))
+        local current_keyword = self.tab == "local" and self.local_keyword or self.cloud_keyword
+        if current_keyword and current_keyword ~= "" then
+            self:clearSearch()
+        else
+            self:callHost("showInfo", _("请输入要搜索的书名或作者"))
+        end
         return
     end
     if self.tab == "local" then
@@ -456,7 +785,7 @@ function ShelfView:runSearch(keyword)
         self.cloud_keyword = keyword
         self:runCloudSearch(keyword)
     end
-    self:refreshTopBar()
+    self:rebuildTopBar()
 end
 
 function ShelfView:runCloudSearch(keyword)
@@ -464,11 +793,10 @@ function ShelfView:runCloudSearch(keyword)
         self:renderCloudFilter(keyword)
         return
     end
-    -- 书架尚未加载：先拉取本账号书架，完成后立即按关键词过滤。
     self.menu:showList({
         { text = _("正在获取微信读书书架……"), select_enabled = false, dim = true },
     })
-    if self.cloud_loading then return end
+    if self.cloud_loading or not self.api or type(self.api.getShelfAsync) ~= "function" then return end
     self.cloud_loading = true
     self:showCloudBusy()
     local started, start_err = pcall(self.api.getShelfAsync, self.api, function(shelf, err)
@@ -492,6 +820,7 @@ function ShelfView:runCloudSearch(keyword)
         end
         self.cloud_error = nil
         self.cloud_books = shelf
+        pcall(ShelfCache.save, shelf)
         if self.tab == "cloud" and self.cloud_keyword then
             self:renderCloudFilter(self.cloud_keyword)
         end
@@ -509,7 +838,7 @@ function ShelfView:renderCloudFilter(keyword)
     if #matched == 0 then
         self.menu:showList({
             { text = string.format(_("微信读书书架中没有与「%s」匹配的书"), keyword), select_enabled = false, dim = true },
-            { text = _("轻触上方搜索框可清除关键词"), select_enabled = false, dim = true },
+            { text = _("轻触上方「清除」可恢复全部书架"), select_enabled = false, dim = true },
         })
         return
     end
@@ -520,7 +849,7 @@ function ShelfView:renderCloudFilter(keyword)
     self.menu:showGrid(matched, function(menu, book)
         self:openCloudBook(book)
     end)
-    self:requestCovers(matched, "cloud", math.min(#matched, 24))
+    self:requestCovers(matched, "cloud", 1, math.min(#matched, 24))
 end
 
 -- ---------------------------------------------------------------------------

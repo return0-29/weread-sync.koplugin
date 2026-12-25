@@ -8,16 +8,16 @@ local chapters = {
 
 local first, first_err = Mapper.localToRemote(chapters, 0)
 assert(first, tostring(first_err))
-assert(first.chapter_uid == 11 and first.chapter_offset == 0)
+assert(first.chapter_uid == "11" and first.chapter_offset == 0) -- uid kept as string
 
 local middle = assert(Mapper.localToRemote(chapters, 0.5))
-assert(middle.chapter_uid == 12)
+assert(middle.chapter_uid == "12")
 assert(middle.chapter_idx == 1)
 assert(middle.chapter_offset == 150)
 assert(middle.percent == 50)
 
 local last = assert(Mapper.localToRemote(chapters, 1))
-assert(last.chapter_uid == 13 and last.chapter_offset == 100)
+assert(last.chapter_uid == "13" and last.chapter_offset == 100)
 
 local with_cover = {
     { chapterUid = 10, chapterIdx = 0, wordCount = 50, title = "封面" },
@@ -25,7 +25,7 @@ local with_cover = {
     { chapterUid = 12, chapterIdx = 2, wordCount = 100, title = "第二章" },
 }
 local after_cover = assert(Mapper.localToRemote(with_cover, 0))
-assert(after_cover.chapter_uid == 11, "cover must not distort book progress mapping")
+assert(after_cover.chapter_uid == "11", "cover must not distort book progress mapping")
 
 local missing, missing_err = Mapper.localToRemote({}, 0.5)
 assert(missing == nil and missing_err == "chapter_catalog_empty")

@@ -15,12 +15,20 @@
 -- 纯逻辑（版本解析/比较、资源挑选、解压校验）不依赖 KOReader，便于单测。
 
 local Subprocess = require("weread_sync/subprocess")
+local HttpUtil = require("weread_sync/http_util")
 
 local Updater = {}
 Updater.__index = Updater
 
 local USER_AGENT = "weread-sync-updater"
 local API_LATEST = "https://api.github.com/repos/return0-29/weread-sync.koplugin/releases/latest"
+local MIRROR_PREFIXES = {
+    "https://ghfast.top/",
+    "https://gh-proxy.com/",
+    "https://ghproxy.net/",
+    "https://gh.llkk.cc/",
+    "https://github.moeyy.xyz/",
+}
 local PLUGIN_DIR_NAME = "weread-sync.koplugin"
 local BACKUP_SUFFIX = ".bak"
 local STAGING_NAME = "weread-sync-update-staging"
@@ -160,60 +168,155 @@ function Updater:new(opts)
     }, self)
 end
 
---- 后台请求 releases/latest，回调 (result, err)。
+function Updater.build_candidate_urls(url)
+    url = tostring(url or "")
+    local candidates = { url }
+    if url:match("^https://github%.com/") or url:match("^https://api%.github%.com/")
+        or url:match("^https://objects%.githubusercontent%.com/") then
+        for _, prefix in ipairs(MIRROR_PREFIXES) do
+            candidates[#candidates + 1] = prefix .. url
+        end
+    end
+    return candidates
+end
+
+local function is_valid_zip(path)
+    local f = io.open(path, "rb")
+    if not f then return false end
+    local magic = f:read(4)
+    local size = f:seek("end") or 0
+    f:close()
+    return size > 100 and type(magic) == "string" and magic:sub(1, 2) == "PK"
+end
+
+local function shell_quote(s)
+    return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
+end
+
+local function curl_download_ipv4(url, dest_path, timeout)
+    local cmd = string.format(
+        "curl -4 -fsSL --connect-timeout 10 --max-time %d -A %s -o %s %s >/dev/null 2>&1",
+        math.max(20, tonumber(timeout) or 30),
+        shell_quote(USER_AGENT),
+        shell_quote(dest_path),
+        shell_quote(url)
+    )
+    local ok = os.execute(cmd)
+    return ok == 0 or ok == true
+end
+
+local function curl_fetch_text_ipv4(url, timeout)
+    local cmd = string.format(
+        "curl -4 -fsSL --connect-timeout 10 --max-time %d -A %s -H %s %s 2>/dev/null",
+        math.max(15, tonumber(timeout) or 20),
+        shell_quote(USER_AGENT),
+        shell_quote("Accept: application/vnd.github+json"),
+        shell_quote(url)
+    )
+    local pipe = io.popen(cmd, "r")
+    if not pipe then return nil end
+    local body = pipe:read("*a") or ""
+    pipe:close()
+    if body ~= "" then return body end
+    return nil
+end
+
+--- 后台请求 releases/latest，支持 IPv4 优先、镜像回退与 curl -4 兜底，回调 (result, err)。
 function Updater:checkAsync(callback)
     local api_url, timeout = self.api_url, self.timeout
+    local candidates = Updater.build_candidate_urls(api_url)
     return Subprocess.run(function()
         local http = require("socket.http")
         local ltn12 = require("ltn12")
         local socketutil = require("socketutil")
-        local response = {}
-        socketutil:set_timeout(timeout, timeout)
-        local _, code, _, err = http.request({
-            url = api_url,
-            method = "GET",
-            headers = { ["User-Agent"] = USER_AGENT, ["Accept"] = "application/vnd.github+json" },
-            sink = ltn12.sink.table(response),
-        })
-        socketutil:reset_timeout()
-        return { ok = true, body = table.concat(response), code = code, err = err }
+        local last_err = "update_check_failed"
+        for _, target_url in ipairs(candidates) do
+            local response = {}
+            local ok_req, res, code, _, err = HttpUtil.requestIPv4(http, socketutil, {
+                url = target_url,
+                method = "GET",
+                headers = { ["User-Agent"] = USER_AGENT, ["Accept"] = "application/vnd.github+json" },
+                sink = ltn12.sink.table(response),
+            }, timeout, timeout)
+            local body = table.concat(response)
+            if ok_req and HttpUtil.isOkStatus(code) and body ~= "" then
+                if body:find('"tag_name"', 1, true) then
+                    return { ok = true, body = body, code = code }
+                end
+            end
+            if not ok_req then
+                last_err = tostring(res or "request_error")
+            else
+                last_err = tostring(err or ("HTTP " .. tostring(code)))
+            end
+        end
+        -- LuaSocket 全部失败（如子进程 DNS/IPv6 异常）时，用系统 curl -4 再试一遍
+        for _, target_url in ipairs(candidates) do
+            local body = curl_fetch_text_ipv4(target_url, math.max(15, timeout))
+            if body and body:find('"tag_name"', 1, true) then
+                return { ok = true, body = body, code = 200 }
+            end
+        end
+        if last_err:lower():find("name resolution", 1, true) then
+            last_err = "DNS 解析失败（请确认 Kindle Wi-Fi 已连接并稍后重试）：" .. last_err
+        end
+        return { ok = false, err = last_err }
     end, function(packet, err)
         if not packet then callback(nil, err or "update_check_failed"); return end
-        if not packet.body then callback(nil, packet.err or "update_check_failed"); return end
+        if not packet.ok or not packet.body then
+            callback(nil, packet.err or err or "update_check_failed")
+            return
+        end
         local result, perr = Updater.parse_release(packet.body)
         if not result then callback(nil, perr); return end
         callback(result)
-    end, math.max(30, timeout + 15))
+    end, math.max(90, timeout * #candidates * 2 + 15))
 end
 
---- 后台下载 zip 到 dest_path，回调 (dest_path, err)。
+--- 后台下载 zip 到 dest_path，支持 IPv4 强制、GitHub 镜像回退与 curl -4 兜底，回调 (dest_path, err)。
 function Updater:downloadAsync(url, dest_path, callback)
     local timeout = self.timeout
+    local candidates = Updater.build_candidate_urls(url)
     return Subprocess.run(function()
         local http = require("socket.http")
         local ltn12 = require("ltn12")
         local socketutil = require("socketutil")
-        local file, open_err = io.open(dest_path, "wb")
-        if not file then return { ok = false, error = "open_zip_failed:" .. tostring(open_err) } end
-        socketutil:set_timeout(timeout, -1) -- 下载不设总超时，块超时兜底卡死连接
-        local _, code, _, status = http.request({
-            url = url,
-            method = "GET",
-            headers = { ["User-Agent"] = USER_AGENT, ["Accept"] = "application/octet-stream" },
-            sink = ltn12.sink.file(file),
-        })
-        socketutil:reset_timeout()
-        pcall(file.close, file)
-        if not code or code < 200 or code >= 300 then
+        local last_err = "download_failed"
+        for _, target_url in ipairs(candidates) do
             os.remove(dest_path)
-            return { ok = false, error = "download_http_" .. tostring(code or status or "error") }
+            local file, open_err = io.open(dest_path, "wb")
+            if not file then return { ok = false, error = "open_zip_failed:" .. tostring(open_err) } end
+            local ok_req, res, code, _, status = HttpUtil.requestIPv4(http, socketutil, {
+                url = target_url,
+                method = "GET",
+                headers = { ["User-Agent"] = USER_AGENT, ["Accept"] = "application/octet-stream" },
+                sink = ltn12.sink.file(file),
+            }, timeout, timeout)
+            pcall(file.close, file)
+            if ok_req and HttpUtil.isOkStatus(code) and is_valid_zip(dest_path) then
+                return { ok = true, path = dest_path }
+            end
+            os.remove(dest_path)
+            if not ok_req then
+                last_err = "download_http_" .. tostring(res or "error")
+            else
+                last_err = "download_http_" .. tostring(code or status or "error")
+            end
         end
-        return { ok = true, path = dest_path }
+        -- LuaSocket 全部失败（如部分系统 IPv6/TLS 限制）时，尝试系统 curl -4 走加速镜像下载
+        for _, target_url in ipairs(candidates) do
+            os.remove(dest_path)
+            if curl_download_ipv4(target_url, dest_path, math.max(30, timeout * 2)) and is_valid_zip(dest_path) then
+                return { ok = true, path = dest_path }
+            end
+            os.remove(dest_path)
+        end
+        return { ok = false, error = last_err }
     end, function(packet, err)
         if not packet then callback(nil, err or "download_failed"); return end
         if not packet.ok then callback(nil, packet.error or "download_failed"); return end
         callback(packet.path)
-    end, math.max(60, timeout + 15))
+    end, math.max(120, timeout * #candidates * 2 + 20))
 end
 
 local function mkdir_p(lfs, path)

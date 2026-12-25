@@ -15,10 +15,12 @@ function AutoSync:new(ui_manager, run_check, options)
         page_threshold = math.max(1, math.floor(tonumber(options.page_threshold) or 8)),
         idle_delay = math.max(1, tonumber(options.idle_delay) or 20),
         min_interval = math.max(0, tonumber(options.min_interval) or 180),
+        recovery_min_interval = math.max(0, tonumber(options.recovery_min_interval) or 30),
         document_path = nil,
         last_page = nil,
         page_changes = 0,
         last_check_at = nil,
+        last_recovery_at = nil,
         initial_task = nil,
         idle_task = nil,
         recovery_task = nil,
@@ -65,6 +67,13 @@ function AutoSync:new(ui_manager, run_check, options)
             self.awaiting_network = true
             return
         end
+        local now = self:_now()
+        local remaining = self.recovery_min_interval - (now - (self.last_recovery_at or -math.huge))
+        if remaining > 0 then
+            self:_scheduleRecovery(remaining)
+            return
+        end
+        self.last_recovery_at = now
         self.awaiting_network = false
         self.page_changes = 0
         self:_runCheck("recovery")
@@ -123,6 +132,23 @@ function AutoSync:_scheduleRecovery(delay)
     self:_cancelRecovery()
     self.recovery_scheduled = true
     self.ui:scheduleIn(delay or 0.5, self.recovery_task)
+end
+
+function AutoSync:configure(options)
+    options = options or {}
+    if options.page_threshold ~= nil then
+        self.page_threshold = math.max(1, math.floor(tonumber(options.page_threshold) or self.page_threshold))
+    end
+    if options.idle_delay ~= nil then
+        self.idle_delay = math.max(1, tonumber(options.idle_delay) or self.idle_delay)
+    end
+    if options.min_interval ~= nil then
+        self.min_interval = math.max(0, tonumber(options.min_interval) or self.min_interval)
+    end
+    if options.recovery_min_interval ~= nil then
+        self.recovery_min_interval = math.max(0, tonumber(options.recovery_min_interval) or self.recovery_min_interval)
+    end
+    return self
 end
 
 function AutoSync:setEnabled(enabled)

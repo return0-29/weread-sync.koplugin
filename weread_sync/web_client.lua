@@ -5,6 +5,7 @@ local http = require("socket.http")
 local socketutil = require("socketutil")
 local Cookie = require("weread_sync/cookie")
 local Protocol = require("weread_sync/protocol")
+local HttpUtil = require("weread_sync/http_util")
 
 local ok_json, json = pcall(require, "json")
 if not ok_json then ok_json, json = pcall(require, "rapidjson") end
@@ -82,20 +83,15 @@ function Client:request(url, options)
     -- login silently stalls after a successful scan. Disable the total timeout
     -- for long-poll calls; the per-receive block timeout still bounds a stuck
     -- connection.
-    if options.long_poll then
-        socketutil:set_timeout(timeout, -1)
-    else
-        socketutil:set_timeout(timeout, timeout)
-    end
-    local ok, success, code, response_headers, status = pcall(http.request, {
+    local total_timeout = options.long_poll and -1 or timeout
+    local ok, success, code, response_headers, status = HttpUtil.requestIPv4(http, socketutil, {
         url = url,
         method = options.method or (body and "POST" or "GET"),
         source = body and ltn12.source.string(body) or nil,
         sink = socketutil.table_sink(response),
         headers = headers,
         redirect = false,
-    })
-    socketutil:reset_timeout()
+    }, timeout, total_timeout)
 
     local set_cookie = header(response_headers, "set-cookie")
     if set_cookie and is_weread_url(url) then
@@ -118,7 +114,7 @@ end
 function Client:requestJSON(url, options)
     local body, code, headers, err = self:request(url, options)
     if not body then return nil, err or ("HTTP " .. tostring(code)) end
-    if not code or code < 200 or code >= 300 then
+    if not HttpUtil.isOkStatus(code) then
         return nil, "HTTP " .. tostring(code)
     end
     local ok, result = pcall(decode, body)
@@ -161,7 +157,7 @@ function Client:renewCookieAsync(callback)
         persist_cookies = false,
         timeout = 8,
     }, function(raw, request_err, code, headers, final_url, renewed_cookies)
-        if not raw or not code or code < 200 or code >= 300 then
+        if not raw or not HttpUtil.isOkStatus(code) then
             callback(nil, request_err or ("HTTP " .. tostring(code)))
             return
         end
@@ -187,7 +183,7 @@ function Client:getReaderPage(book_id)
         referer = BASE .. "/",
     })
     if not body then return nil, err end
-    if not code or code < 200 or code >= 300 then return nil, "Reader page HTTP " .. tostring(code) end
+    if not HttpUtil.isOkStatus(code) then return nil, "Reader page HTTP " .. tostring(code) end
     return body, url
 end
 
@@ -201,7 +197,7 @@ function Client:reportRead(payload, reader_url)
     if type(payload) ~= "table" then return nil, "Missing report payload" end
     local safe = {}
     for key, value in pairs(payload) do safe[key] = value end
-    safe.rt = 0
+    safe.rt = math.max(0, math.min(4 * 60 * 60, math.floor(tonumber(safe.rt) or 0)))
     local result, err = self:requestJSON(BASE .. "/web/book/read", {
         method = "POST",
         body = encode(safe),

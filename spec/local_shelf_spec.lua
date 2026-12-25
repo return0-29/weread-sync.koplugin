@@ -67,5 +67,34 @@ assert(books2[1].linked == false)
 local l2, u2 = LocalShelf.group(nil)
 assert(type(l2) == "table" and type(u2) == "table" and #l2 == 0 and #u2 == 0)
 
+-- Regression (v1.3.1): binding added after first enumerate must show as
+-- linked on re-enumerate; the shelf view refresh relies on this instead of
+-- keeping the pre-binding snapshot label （未关联）.
+bindings["/books/b.pdf"] = { book_id = "B2", title = "球状闪电", author = "刘慈欣" }
+local books3 = LocalShelf.enumerate(settings)
+local b3
+for _, b in ipairs(books3) do if b.file_path == "/books/b.pdf" then b3 = b end end
+assert(b3 and b3.linked == true and b3.book_id == "B2",
+    "re-enumerate after binding shows linked")
+bindings["/books/b.pdf"] = nil
+local books4 = LocalShelf.enumerate(settings)
+for _, b in ipairs(books4) do if b.file_path == "/books/b.pdf" then b3 = b end end
+assert(b3 and b3.linked == false, "re-enumerate after unbind shows unlinked")
+
+-- Wiring: bind/unbind paths must notify the visible shelf to refresh.
+local function read_file(path)
+    local f = assert(io.open(path, "r"))
+    local c = f:read("*a")
+    f:close()
+    return c
+end
+local main_src = read_file("main.lua")
+local _, refresh_calls = main_src:gsub("self:refreshActiveLocalShelf%(%)", "")
+assert(refresh_calls >= 4,
+    "bind/unbind paths refresh active shelf, got " .. refresh_calls)
+assert(read_file("weread_sync/shelf_view.lua"):find(
+    "function ShelfView:refreshLocalShelfIfVisible", 1, true),
+    "shelf view exposes refreshLocalShelfIfVisible")
+
 restore()
 print("local_shelf_spec: OK")

@@ -79,6 +79,12 @@ assert(auto:onPageUpdate(5) == false)
 assert(auto:onResume() == true)
 assert(ui.tasks[auto.recovery_task] == 1)
 ui:run(auto.recovery_task)
+-- Recovery checks are throttled to one per recovery_min_interval (30s
+-- default, as configured in main.lua): the resume check reschedules
+-- instead of firing immediately after the previous recovery.
+assert(calls[4] == nil and ui.tasks[auto.recovery_task] == 30)
+ui.now = ui.now + 30
+ui:run(auto.recovery_task)
 assert(calls[4] == "recovery")
 
 -- Resume while offline waits for the network event.
@@ -88,6 +94,7 @@ assert(auto:onResume() == true)
 assert(next(ui.tasks) == nil and auto.awaiting_network == true)
 online = true
 assert(auto:onNetworkConnected() == true)
+ui.now = ui.now + 30 -- past the recovery throttle window
 ui:run(auto.recovery_task)
 assert(calls[5] == "recovery")
 
@@ -104,6 +111,7 @@ auto:onNetworkDisconnecting()
 assert(auto:onNetworkConnected() == true)
 assert(auto:onNetworkConnected() == true)
 assert(ui.tasks[auto.recovery_task] == 0.5)
+ui.now = ui.now + 30
 ui:run(auto.recovery_task)
 assert(calls[6] == "recovery")
 

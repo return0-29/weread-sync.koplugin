@@ -193,13 +193,23 @@ function Bridge.notify(ctx, text)
     end
     local core = Bridge.core()
     if core and type(core.Notify) == "table" and type(core.Notify.toast) == "function" then
-        local ok = pcall(core.Notify.toast, text, 2)
+        local ok = pcall(core.Notify.toast, text, 2.5)
         if ok then return end
     end
     local ok_ui, UIManager = pcall(require, "ui/uimanager")
     local ok_msg, InfoMessage = pcall(require, "ui/widget/infomessage")
     if ok_ui and ok_msg then
-        pcall(function() UIManager:show(InfoMessage:new{ text = text }) end)
+        pcall(function()
+            local msg = InfoMessage:new{ text = text, timeout = 2.5 }
+            local original_on_close = msg.onCloseWidget
+            msg.onCloseWidget = function(widget)
+                if original_on_close then original_on_close(widget) end
+                UIManager:nextTick(function()
+                    pcall(UIManager.setDirty, UIManager, "all", "full")
+                end)
+            end
+            UIManager:show(msg)
+        end)
     end
 end
 
@@ -347,6 +357,19 @@ function Bridge.ensureShelf(force)
         return
     end
 
+    if not shelf.books then
+        local ok_sc, ShelfCache = pcall(require, "weread_sync/shelf_cache")
+        if ok_sc and ShelfCache and type(ShelfCache.load) == "function" then
+            local ok_l, cached = pcall(ShelfCache.load)
+            if ok_l and cached and type(cached.books) == "table" and #cached.books > 0 then
+                local ok_sb, ShelfBooks = pcall(require, "weread_sync/shelf_books")
+                shelf.books = ok_sb and ShelfBooks.prepare(cached.books) or cached.books
+                shelf.fetched_at = tonumber(cached.saved_at) or 0
+                shelf.status = "ready"
+            end
+        end
+    end
+
     if shelf.loading then return end
     if not force and shelf.books and shelf.status == "ready"
         and (os.time() - shelf.fetched_at) < SHELF_TTL_SECONDS then
@@ -386,6 +409,10 @@ function Bridge.ensureShelf(force)
             shelf.error = nil
             shelf.fetched_at = os.time()
             shelf.status = #shelf.books > 0 and "ready" or "empty"
+            local ok_sc, ShelfCache = pcall(require, "weread_sync/shelf_cache")
+            if ok_sc and ShelfCache and type(ShelfCache.save) == "function" then
+                pcall(ShelfCache.save, { books = shelf.books })
+            end
             downloadCovers(shelf.books)
         end
         Bridge.refreshScreens()
@@ -422,14 +449,14 @@ end
 
 --- Flips the automatic check setting, mirroring the plugin menu entry.
 function Bridge.toggleAutoSync()
-    local host = Bridge.readerHost()
-    if not host then return false, "no_open_document" end
+    local host = Bridge.readerHost() or Bridge.host{ prefer = "fm" }
+    if not host or type(host.settings) ~= "table" then return false, "no_host" end
     local enabled = not (host.settings:get("auto_sync", false) == true)
     host.settings:set("auto_sync", enabled)
     if host.auto_sync and type(host.auto_sync.setEnabled) == "function" then
         pcall(host.auto_sync.setEnabled, host.auto_sync, enabled)
     end
-    if enabled and type(host.onReaderReady) == "function" then
+    if enabled and host.ui and host.ui.document and type(host.onReaderReady) == "function" then
         pcall(host.onReaderReady, host)
     end
     if type(host.showInfo) == "function" then
@@ -444,7 +471,7 @@ end
 local function descriptors()
     return {
         action("weread_shelf", _("书架"), "nerd:F405", "dialog", function()
-            return Bridge.call("showBookShelf", { prefer = "fm" })
+            return Bridge.call("showBookShelf")
         end),
         action("weread_sync_now", _("手动同步当前书籍"), "nerd:E28B", "dialog", function()
             local host = Bridge.readerHost()
@@ -456,8 +483,8 @@ local function descriptors()
         action("weread_auto_sync", _("自动检查并提示同步"), "nerd:F097", "dialog", function()
             return Bridge.toggleAutoSync()
         end, function()
-            local host = Bridge.readerHost()
-            if not host then return false end
+            local host = Bridge.host{ prefer = "reader" }
+            if not host or type(host.settings) ~= "table" then return false end
             local ok, value = pcall(host.settings.get, host.settings, "auto_sync", false)
             return ok and value == true
         end),

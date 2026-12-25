@@ -55,8 +55,14 @@ assert(type(fail_packet) == "table" and fail_packet.ok == false)
 assert(tostring(fail_packet.error):find("boom", 1, true) ~= nil)
 
 -- 临时目录不可用时，小响应降级为直接走管道（D: 前缀）。
-package.preload["datastorage"] = function()
-    return { getDataDir = function() return "/nonexistent_dir_weread" end }
+-- Deterministic on desktop too: /tmp exists there, so simulate the
+-- temp file being unwritable instead of relying on a missing dir.
+local real_io_open = io.open
+io.open = function(path, mode)
+    if type(path) == "string" and path:find(".weread_sync_", 1, true) then
+        return nil, "simulated unwritable temp dir"
+    end
+    return real_io_open(path, mode)
 end
 local inline_packet, inline_err
 Subprocess.run(function()
@@ -69,5 +75,6 @@ assert(type(inline_packet) == "table" and inline_packet.payload == "small",
     "small payload must degrade to the pipe when the temp dir is unavailable")
 assert(type(worker_output) == "string" and worker_output:sub(1, 2) == "D:",
     "the pipe must carry a D: inline payload, got: " .. tostring(worker_output))
+io.open = real_io_open
 
 print("subprocess_spec: OK")

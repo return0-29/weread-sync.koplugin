@@ -2,6 +2,7 @@
 -- Official Gateway supplies metadata, chapter catalog and cloud progress.
 -- Web Reader is used only for the progress-write operation.
 local Report = require("weread_sync/report")
+local HttpUtil = require("weread_sync/http_util")
 
 local ok_json, json = pcall(require, "json")
 if not ok_json then json = require("rapidjson") end
@@ -45,6 +46,7 @@ local function retryable_context_error(err)
     return err:find("reader_page_failed", 1, true) ~= nil
         or err:find("reader_state_failed", 1, true) ~= nil
         or err:find("reader_context_incomplete", 1, true) ~= nil
+        or err:find("reader_book_id_mismatch", 1, true) ~= nil
 end
 
 function Uploader:new(reader_context, web_client)
@@ -55,7 +57,7 @@ function Uploader:new(reader_context, web_client)
     }, self)
 end
 
-function Uploader:upload(book_id, position, callback)
+function Uploader:upload(book_id, position, callback, options)
     assert(type(callback) == "function", "callback is required")
     if self.busy then callback(nil, "upload_busy"); return false end
     book_id = tostring(book_id or "")
@@ -64,6 +66,12 @@ function Uploader:upload(book_id, position, callback)
         callback(nil, "missing_local_position")
         return false
     end
+
+    options = options or {}
+    local elapsed_seconds = tonumber(options.elapsed_seconds)
+    if elapsed_seconds == nil then elapsed_seconds = tonumber(position.elapsed_seconds) end
+    elapsed_seconds = math.max(0, math.min(4 * 60 * 60,
+        math.floor(elapsed_seconds or 0)))
 
     self.busy = true
     local finished = false
@@ -85,12 +93,11 @@ function Uploader:upload(book_id, position, callback)
             finish(nil, "enter_payload_failed: " .. tostring(enter_payload))
             return
         end
-        local ok_report, report_payload = pcall(Report.build, context, position)
+        local ok_report, report_payload = pcall(Report.build, context, position, elapsed_seconds)
         if not ok_report then
             finish(nil, "report_payload_failed: " .. tostring(report_payload))
             return
         end
-        report_payload.rt = 0
 
         local function post_payload(payload, stage, next_step)
             local request_options = {
@@ -102,7 +109,7 @@ function Uploader:upload(book_id, position, callback)
                 timeout = 8,
             }
             local function on_response(raw, request_err, code)
-                if not raw or not code or code < 200 or code >= 300 then
+                if not raw or not HttpUtil.isOkStatus(code) then
                     finish(nil, stage .. "_transport_failed: "
                         .. tostring(request_err or ("HTTP " .. tostring(code))))
                     return
@@ -125,7 +132,7 @@ function Uploader:upload(book_id, position, callback)
                         response = response,
                         progress = tonumber(position.percent)
                             or (tonumber(position.fraction) or 0) * 100,
-                        rt = 0,
+                        rt = elapsed_seconds,
                     })
                 end
             end
@@ -141,8 +148,9 @@ function Uploader:upload(book_id, position, callback)
             end
         end
 
-        -- Match upstream behavior: establish the reader session first,
-        -- then report the actual progress. rt is hard-coded to zero.
+        -- Establish the reader session first, then report progress with
+        -- the real elapsed reading time. Reporting rt=0 left the server
+        -- record unmaintained (progress=0) in live testing.
         post_payload(enter_payload, "enter_read", function()
             post_payload(report_payload, "progress_report", nil)
         end)

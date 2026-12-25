@@ -21,10 +21,51 @@ function ReaderState.extract(html, decoder)
         return nil, "empty_reader_page"
     end
 
+    local function extract_initial_state(src)
+        local _, start_pos = src:find("window%.__INITIAL_STATE__%s*=%s*")
+        if start_pos then
+            local pos = start_pos + 1
+            if src:sub(pos, pos) == "{" then
+                local depth = 0
+                local in_str = false
+                local escaped = false
+                for i = pos, #src do
+                    local ch = src:sub(i, i)
+                    if in_str then
+                        if escaped then
+                            escaped = false
+                        elseif ch == "\\" then
+                            escaped = true
+                        elseif ch == '"' then
+                            in_str = false
+                        end
+                    else
+                        if ch == '"' then
+                            in_str = true
+                        elseif ch == "{" then
+                            depth = depth + 1
+                        elseif ch == "}" then
+                            depth = depth - 1
+                            if depth == 0 then
+                                return src:sub(pos, i)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        return src:match([[window%.__INITIAL_STATE__%s*=%s*(.-)%s*;%s*%(function]])
+    end
+
+    local function non_empty(v)
+        if v == nil then return nil end
+        local s = tostring(v)
+        if s == "" then return nil end
+        return v
+    end
+
     local reader
-    local encoded = html:match(
-        [[window%.__INITIAL_STATE__%s*=%s*(.-)%s*;%s*%(function]]
-    )
+    local encoded = extract_initial_state(html)
     if encoded then
         local initial = decode_json(encoded, decoder)
         if type(initial) == "table" and type(initial.reader) == "table" then
@@ -40,13 +81,17 @@ function ReaderState.extract(html, decoder)
     local progress_book = type(progress.book) == "table" and progress.book or progress
 
     local state = {
-        book_id = book_info.bookId or html_field(html, "bookId")
-            or html:match([["bookId"%s*:%s*(%d+)]]),
-        title = book_info.title or html_field(html, "title"),
-        author = book_info.author or html_field(html, "author"),
-        psvts = reader.psvts or html_field(html, "psvts"),
-        pclts = reader.pclts or html_field(html, "pclts"),
-        token = reader.token or html_field(html, "token"),
+        book_id = non_empty(book_info.bookId)
+            or non_empty(book_info.book_id)
+            or non_empty(progress_book.bookId)
+            or non_empty(progress_book.book_id)
+            or non_empty(html_field(html, "bookId"))
+            or non_empty(html:match([["bookId"%s*:%s*(%d+)]])),
+        title = non_empty(book_info.title) or non_empty(html_field(html, "title")),
+        author = non_empty(book_info.author) or non_empty(html_field(html, "author")),
+        psvts = non_empty(reader.psvts) or non_empty(html_field(html, "psvts")),
+        pclts = non_empty(reader.pclts) or non_empty(html_field(html, "pclts")),
+        token = non_empty(reader.token) or non_empty(html_field(html, "token")),
         current_chapter = current_chapter,
         progress = progress_book,
     }

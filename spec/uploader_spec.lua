@@ -40,7 +40,7 @@ local function make_context(fetch)
     end }
 end
 
--- Happy path: enter-read first, then report; duration remains zero.
+-- Happy path: enter-read first, then report with real elapsed time.
 local client = make_client({
     '{"succ":true,"synckey":"enter"}',
     '{"succ":true,"synckey":"accepted"}',
@@ -49,12 +49,13 @@ local uploader = Uploader:new(make_context(), client)
 local result, upload_err
 assert(uploader:upload("BOOK-1", position, function(value, err)
     result, upload_err = value, err
-end))
+end, { elapsed_seconds = 456 }))
 assert(result, upload_err)
-assert(result.accepted == true and result.rt == 0)
+assert(result.accepted == true and result.rt == 456)
 assert(#client.calls == 2)
 assert(client.calls[1].b ~= nil and client.calls[1].ps == "session-psvts")
-assert(client.calls[2].rt == 0 and client.calls[2].pr == 40)
+assert(client.calls[2].rt == 456 and client.calls[2].pr == 40)
+assert(client.calls[1].rt == nil)
 assert(client.calls[2].c ~= nil and client.calls[2].ci == 0)
 assert(uploader.busy == false)
 

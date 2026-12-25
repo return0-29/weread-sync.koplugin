@@ -1,3 +1,4 @@
+local HttpUtil = require("weread_sync/http_util")
 -- Unified WeRead authorization: QR login with an isolated temporary Cookie jar.
 -- One scan authenticates the Web Reader session (wr_vid / wr_skey / wr_rt) and
 -- then exchanges that session for the official Skills API Key (wrk-...).
@@ -100,7 +101,7 @@ function QRLogin:_request_json(url, options, generation, callback)
             callback(nil, err or ("HTTP " .. tostring(code)))
             return
         end
-        if not code or code < 200 or code >= 300 then
+        if not HttpUtil.isOkStatus(code) then
             callback(nil, "HTTP " .. tostring(code))
             return
         end
@@ -140,7 +141,7 @@ function QRLogin:start()
     }, function(body, err, code, _headers, _final_url, cookies)
         if generation ~= self.generation then return end
         if type(cookies) == "table" then self.login_cookies = cookies end
-        if not body or not code or code < 200 or code >= 300 then
+        if not body or not HttpUtil.isOkStatus(code) then
             self.login_cookies = nil
             self:_message(_("无法打开微信读书登录页面：") .. encode_error(err or ("HTTP " .. tostring(code))))
             return
@@ -190,10 +191,18 @@ function QRLogin:_show_qr(generation)
     }
     self.qr_dialog = dialog
     UIManager:show(dialog)
-    UIManager:show(InfoMessage:new{
+    local tip = InfoMessage:new{
         text = _("请用微信扫一扫二维码，然后在手机上点击「确认登录」。"),
-        timeout = 2,
-    })
+        timeout = 2.5,
+    }
+    local original_tip_close = tip.onCloseWidget
+    tip.onCloseWidget = function(widget)
+        if original_tip_close then original_tip_close(widget) end
+        UIManager:nextTick(function()
+            pcall(UIManager.setDirty, UIManager, "all", "full")
+        end)
+    end
+    UIManager:show(tip)
     UIManager:scheduleIn(0.5, function()
         if generation == self.generation then self:_poll(generation, nil) end
     end)
@@ -416,7 +425,7 @@ function QRLogin:_finish(generation, api_key, reason)
         parts[#parts + 1] = _("请稍后在「手动设置 Skill API Key」中粘贴。")
     end
     -- 登录结果总结（多行），稍长一点但仍会自动消失，不长期占用屏幕。
-    self.host:showInfo(table.concat(parts, "\n"), 3)
+    self.host:showInfo(table.concat(parts, "\n"), 2.5)
 end
 
 -- Exposed for the spec suite: the only place that decides what counts as a

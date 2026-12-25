@@ -3,6 +3,7 @@
 -- Web Reader HTML is used only for session-bound report credentials.
 local Protocol = require("weread_sync/protocol")
 local ReaderState = require("weread_sync/reader_state")
+local HttpUtil = require("weread_sync/http_util")
 
 local ok_json, json = pcall(require, "json")
 if not ok_json then ok_json, json = pcall(require, "rapidjson") end
@@ -163,7 +164,7 @@ function ReaderContext:fetchAsync(book_id, callback)
                     timeout = 8,
                     follow_redirects = true,
                 }, function(html, request_err, code)
-                    if not html or not code or code < 200 or code >= 300 then
+                    if not html or not HttpUtil.isOkStatus(code) then
                         callback(nil, "reader_page_failed: "
                             .. tostring(request_err or ("HTTP " .. tostring(code))))
                         return
@@ -174,9 +175,14 @@ function ReaderContext:fetchAsync(book_id, callback)
                         callback(nil, "reader_state_failed: " .. tostring(state_err))
                         return
                     end
-                    if state.book_id ~= nil and tostring(state.book_id) ~= book_id then
-                        callback(nil, "reader_book_id_mismatch")
-                        return
+                    local sb_id = state.book_id ~= nil and tostring(state.book_id) or ""
+                    if sb_id ~= "" and sb_id ~= book_id and sb_id ~= Protocol.e(book_id) then
+                        local gw_title = tostring(book_record.title or book_record.bookName or ""):gsub("^%s+", ""):gsub("%s+$", ""):lower()
+                        local rd_title = tostring(state.title or ""):gsub("^%s+", ""):gsub("%s+$", ""):lower()
+                        if gw_title == "" or rd_title == "" or gw_title ~= rd_title then
+                            callback(nil, "reader_book_id_mismatch")
+                            return
+                        end
                     end
 
                     -- Cloud position is authoritative from Gateway. Only the

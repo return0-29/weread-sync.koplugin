@@ -7,6 +7,7 @@
 local http = require("socket.http")
 local ltn12 = require("ltn12")
 local socketutil = require("socketutil")
+local HttpUtil = require("weread_sync/http_util")
 local logger = require("logger")
 
 local ok_json, json = pcall(require, "json")
@@ -42,7 +43,7 @@ function API:new(options)
     options = options or {}
     return setmetatable({
         settings = assert(options.settings, "settings is required"),
-        timeout = tonumber(options.timeout) or 8,
+        timeout = tonumber(options.timeout) or 12,
         latest_upgrade_info = nil,
     }, self)
 end
@@ -66,22 +67,41 @@ function API:request(api_name, params)
     end
 
     local body = encode(payload)
-    local response = {}
-    socketutil:set_timeout(self.timeout, self.timeout)
-    local call_ok, success, code, headers, status = pcall(http.request, {
-        url = BASE_URL,
-        method = "POST",
-        headers = {
-            ["Authorization"] = "Bearer " .. api_key,
-            ["Content-Type"] = "application/json",
-            ["Accept"] = "application/json",
-            ["Content-Length"] = tostring(#body),
-            ["User-Agent"] = "KOReader-WeReadSync/0.1",
-        },
-        source = ltn12.source.string(body),
-        sink = ltn12.sink.table(response),
-    })
-    socketutil:reset_timeout()
+    local function is_transient_err(msg)
+        msg = tostring(msg or ""):lower()
+        return msg:find("wantread", 1, true) ~= nil
+            or msg:find("timeout", 1, true) ~= nil
+            or msg:find("temporary failure in name resolution", 1, true) ~= nil
+            or msg:find("closed", 1, true) ~= nil
+    end
+
+    local response, call_ok, success, code, headers, status
+    for attempt = 1, 2 do
+        response = {}
+        call_ok, success, code, headers, status = HttpUtil.requestIPv4(http, socketutil, {
+            url = BASE_URL,
+            method = "POST",
+            headers = {
+                ["Authorization"] = "Bearer " .. api_key,
+                ["Content-Type"] = "application/json",
+                ["Accept"] = "application/json",
+                ["Content-Length"] = tostring(#body),
+                ["User-Agent"] = "KOReader-WeReadSync/0.1",
+            },
+            source = ltn12.source.string(body),
+            sink = ltn12.sink.table(response),
+        }, self.timeout, self.timeout)
+        if call_ok and success then break end
+        local raw_err = not call_ok and success or (status or code)
+        if attempt == 1 and is_transient_err(raw_err) then
+            local ok_sock, sock = pcall(require, "socket")
+            if ok_sock and type(sock) == "table" and type(sock.sleep) == "function" then
+                pcall(sock.sleep, 1)
+            end
+        else
+            break
+        end
+    end
 
     if not call_ok then
         logger.warn("WeReadSync: Gateway transport exception", tostring(success))
@@ -91,10 +111,10 @@ function API:request(api_name, params)
         logger.warn("WeReadSync: Gateway transport error", tostring(status or code))
         return nil, "network_error: " .. tostring(status or code)
     end
-    code = tonumber(code)
-    if not code or code < 200 or code >= 300 then
+    if not HttpUtil.isOkStatus(code) then
         return nil, "http_error: " .. tostring(code or status)
     end
+    code = tonumber(code)
 
     local raw = table.concat(response)
     local decoded_ok, result = pcall(decode, raw)

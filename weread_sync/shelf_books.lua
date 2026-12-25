@@ -6,18 +6,19 @@ local CoverCache = require("weread_sync/cover_cache")
 local ShelfBooks = {}
 
 --- Decorates and sorts a raw shelf list in place.
--- Adds is_top / read_update_time / cover_url / cover_path / cover_loaded and
--- orders pinned books first, then most recently read, then by title.
+-- Adds is_top / read_update_time / cover_url / raw_cover_url / cover_path / cover_loaded
+-- and orders pinned books first, then most recently read, then by title.
 function ShelfBooks.prepare(books)
     books = type(books) == "table" and books or {}
     for _, book in ipairs(books) do
         local raw = type(book.raw) == "table" and book.raw or {}
         book.is_top = raw.isTop == true or tonumber(raw.isTop) == 1
         book.read_update_time = tonumber(raw.readUpdateTime) or tonumber(raw.updateTime) or 0
-        book.cover_url = Protocol.normalize_cover_url(book.cover)
+        book.raw_cover_url = type(book.cover) == "string" and book.cover ~= "" and book.cover or nil
+        book.cover_url = Protocol.normalize_cover_url(book.raw_cover_url)
         local cache_ok, path = pcall(CoverCache.getCachedPath, CoverCache, book.book_id)
         if cache_ok then book.cover_path = path end
-        book.cover_loaded = book.cover_path ~= nil or not book.cover_url
+        book.cover_loaded = book.cover_path ~= nil or (not book.cover_url and not book.raw_cover_url)
     end
     table.sort(books, function(a, b)
         if a.is_top ~= b.is_top then return a.is_top end
@@ -30,13 +31,15 @@ function ShelfBooks.prepare(books)
 end
 
 --- Re-reads the local cover cache for books that already carry a cover URL.
--- Used after an async cover download so a rebuild picks the files up.
 function ShelfBooks.refreshCoverPaths(books)
     for _, book in ipairs(books or {}) do
-        local cache_ok, path = pcall(CoverCache.getCachedPath, CoverCache, book.book_id)
-        if cache_ok and path then
-            book.cover_path = path
-            book.cover_loaded = true
+        local key = book.book_id or book.local_cover_key
+        if key then
+            local cache_ok, path = pcall(CoverCache.getCachedPath, CoverCache, key)
+            if cache_ok and path then
+                book.cover_path = path
+                book.cover_loaded = true
+            end
         end
     end
     return books
@@ -47,10 +50,11 @@ function ShelfBooks.missingCoverRecords(books, first, last)
     local records = {}
     for index = first or 1, last or #(books or {}) do
         local book = books[index]
-        if book and not book.cover_path and not book.cover_loaded and book.cover_url then
+        if book and not book.cover_path and not book.cover_loaded and (book.cover_url or book.raw_cover_url) then
             records[#records + 1] = {
                 book_id = tostring(book.book_id),
                 cover_url = book.cover_url,
+                raw_cover_url = book.raw_cover_url,
             }
         end
     end
@@ -58,26 +62,36 @@ function ShelfBooks.missingCoverRecords(books, first, last)
 end
 
 --- Decorates local-shelf books for the cover grid.
--- Local books reuse the cloud cover cache keyed by book_id, so a book present
--- both locally and in the cloud shares a single cached thumbnail. Unbound
--- books carry no cover URL and render a placeholder. Orders bound books
--- first, then by most recently read.
+-- Local books reuse the cloud cover cache keyed by book_id when linked,
+-- and fall back to a cached cover extracted from the local file when needed.
 function ShelfBooks.decorateLocal(books)
     books = type(books) == "table" and books or {}
     for _, book in ipairs(books) do
         book.is_top = false
         book.category = ""
+        book.local_cover_key = CoverCache.keyForLocalFile(book.file_path)
         if book.linked and book.binding then
             book.author = tostring(book.binding.author or "")
-            book.cover_url = Protocol.normalize_cover_url(book.binding.cover)
+            book.raw_cover_url = type(book.binding.cover) == "string" and book.binding.cover ~= "" and book.binding.cover or nil
+            book.cover_url = Protocol.normalize_cover_url(book.raw_cover_url)
             local cache_ok, path = pcall(CoverCache.getCachedPath, CoverCache, book.book_id)
-            if cache_ok then book.cover_path = path end
-            book.cover_loaded = book.cover_path ~= nil or not book.cover_url
+            if cache_ok and path then
+                book.cover_path = path
+            elseif book.local_cover_key then
+                local lok, lpath = pcall(CoverCache.getCachedPath, CoverCache, book.local_cover_key)
+                if lok and lpath then book.cover_path = lpath end
+            end
+            book.cover_loaded = book.cover_path ~= nil or (not book.cover_url and not book.raw_cover_url)
         else
             book.author = ""
+            book.raw_cover_url = nil
             book.cover_url = nil
             book.cover_path = nil
-            book.cover_loaded = true -- no cloud cover: settle to a placeholder
+            if book.local_cover_key then
+                local lok, lpath = pcall(CoverCache.getCachedPath, CoverCache, book.local_cover_key)
+                if lok and lpath then book.cover_path = lpath end
+            end
+            book.cover_loaded = true
         end
     end
     table.sort(books, function(a, b)
@@ -88,7 +102,6 @@ function ShelfBooks.decorateLocal(books)
 end
 
 --- Filters local-shelf books by a keyword (title / author, case-insensitive).
--- Returns a new list and never mutates the input.
 function ShelfBooks.filterLocal(books, keyword)
     keyword = tostring(keyword or ""):gsub("^%s+", ""):gsub("%s+$", ""):lower()
     if keyword == "" then return books end
@@ -104,10 +117,7 @@ function ShelfBooks.filterLocal(books, keyword)
     return out
 end
 
---- Filters the account's own WeRead shelf books by a keyword
--- (title / author, case-insensitive). Unlike the bookstore search, this only
--- narrows the books already present in the user's shelf, so every result keeps
--- its book_id and can be opened / bound directly. Returns a new list.
+--- Filters the account's own WeRead shelf books by a keyword.
 function ShelfBooks.filterCloud(books, keyword)
     keyword = tostring(keyword or ""):gsub("^%s+", ""):gsub("%s+$", ""):lower()
     if keyword == "" then return books end

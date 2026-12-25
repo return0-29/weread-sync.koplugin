@@ -27,6 +27,10 @@ end)
 stub("weread_sync/cover_cache", function()
     return {
         getCachedPath = function(_, book_id) return cached[tostring(book_id)] end,
+        keyForLocalFile = function(file_path)
+            if type(file_path) ~= "string" or file_path == "" then return nil end
+            return "local:" .. file_path
+        end,
     }
 end)
 

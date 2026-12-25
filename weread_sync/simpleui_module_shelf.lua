@@ -143,8 +143,8 @@ end
 -- ---------------------------------------------------------------------------
 -- 状态
 -- ---------------------------------------------------------------------------
-local function signature(state)
-    local parts = { tostring(state.status), state.loading and "1" or "0" }
+local function signature(state, pfx)
+    local parts = { tostring(state.status), state.loading and "1" or "0", tostring(getCount(pfx)) }
     local books = state.books or {}
     parts[#parts + 1] = tostring(#books)
     for index = 1, math.min(#books, MAX_COUNT) do
@@ -155,7 +155,7 @@ local function signature(state)
 end
 
 local function openBook(book)
-    local host = Bridge.host{ prefer = "fm" } or Bridge.host{ prefer = "reader" }
+    local host = Bridge.host{ prefer = "reader" } or Bridge.host{ prefer = "fm" }
     if not host then return end
     local ok, err = pcall(host.showBookDetails, host, book)
     if not ok then
@@ -173,7 +173,7 @@ local function buildWidget(w, ctx)
     Bridge.ensureShelf(false)
     local state = Bridge.shelfState()
     local ink = Bridge.ink(ctx)
-    local sig = signature(state)
+    local sig = signature(state, ctx and ctx.pfx)
 
     if state.status == "no_host" then
         return Widgets.stamp(Widgets.notice(w, NOTICE_H, {
@@ -269,7 +269,7 @@ end
 
 function M.onResume(content, ctx)
     Bridge.ensureShelf(false)
-    local sig = signature(Bridge.shelfState())
+    local sig = signature(Bridge.shelfState(), ctx and ctx.pfx)
     if type(content) == "table" and content._weread_sig == sig then return false end
     return "rebuild"
 end

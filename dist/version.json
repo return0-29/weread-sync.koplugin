@@ -2,7 +2,7 @@
   "version": "1.3.4",
   "tag": "v1.3.4",
   "asset_name": "weread-sync.koplugin-v1.3.4.zip",
-  "size": 180342,
-  "sha256": "63343cbe4c79c7f2842267cc2dd6018eb3e12768327b63aaf02f11d1410235cb",
+  "size": 178462,
+  "sha256": "7e034cb0132c3201d9a04f72ac5605b5189061033ca0d670141d37c234a81e46",
   "notes": "## v1.3.4\n\n- **修复检查更新被 CDN 陈旧清单遮住**：jsDelivr 的 dist/version.json 可能因缓存/purge 限流停在旧版本数小时，此前只信清单会误报「已是最新」（v1.3.2 检查不到 v1.3.3 即此因）。现在检查更新同时查询 jsDelivr 清单与 GitHub API（镜像优先），合并取较新版本；任一渠道失败用另一个，两边都确认无新版才报已是最新。下载候选同样包含 CDN dist 包与镜像 Release 资产，清单提供 sha256 时校验。"
 }

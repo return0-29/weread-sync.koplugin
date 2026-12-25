@@ -67,7 +67,11 @@ local release_json = [[{
 local rel, rerr = Updater.parse_release(release_json)
 assert(rel, rerr)
 eq(rel.version, "0.3.11"); eq(rel.tag, "v0.3.11")
-eq(rel.download_url, "http://x/p"); eq(rel.asset_size, 1234)
+eq(rel.download_url,
+    "https://cdn.jsdelivr.net/gh/return0-29/weread-sync.koplugin@main/dist/weread-sync.koplugin-v0.3.11.zip",
+    "CDN dist candidate first")
+eq(rel.download_urls[3], "http://x/p", "github asset fallback kept")
+eq(rel.asset_size, 1234)
 eq(rel.notes, "release notes")
 local prerelease_json = release_json:gsub('"prerelease":false', '"prerelease":true')
 local _, perr = Updater.parse_release(prerelease_json)
@@ -160,6 +164,40 @@ for _, url in ipairs(dl) do
 end
 local single = Updater.build_download_candidates("https://example.com/x.zip")
 eq(#single, 1); eq(single[1], "https://example.com/x.zip")
+
+-- ── 双渠道合并：清单陈旧不能遮住 GitHub 新版 ─────────────────────────────
+local stale_man = Updater.parse_version_manifest(manifest_json) -- 1.3.2
+local newer_rel = Updater.parse_release([[{
+  "tag_name":"v1.3.3","name":"v1.3.3","body":"notes",
+  "html_url":"http://rel","draft":false,"prerelease":false,
+  "assets":[{"name":"weread-sync.koplugin-v1.3.3.zip",
+             "browser_download_url":"https://github.com/return0-29/weread-sync.koplugin/releases/download/v1.3.3/weread-sync.koplugin-v1.3.3.zip",
+             "size":177087}]
+}]])
+eq(newer_rel.channel, "github")
+eq(newer_rel.download_urls[1],
+    "https://cdn.jsdelivr.net/gh/return0-29/weread-sync.koplugin@main/dist/weread-sync.koplugin-v1.3.3.zip",
+    "github result tries CDN dist first")
+eq(newer_rel.download_urls[3],
+    "https://github.com/return0-29/weread-sync.koplugin/releases/download/v1.3.3/weread-sync.koplugin-v1.3.3.zip")
+local merged = Updater.merge_results(stale_man, newer_rel)
+eq(merged.version, "1.3.3", "stale manifest must not hide newer release")
+eq(merged.stale_manifest_version, "1.3.2")
+eq(merged.sha256, nil, "stale manifest sha must not verify new package")
+-- 反向：清单较新（GitHub API 被墙/缓存）取清单，保留 sha256
+local fresh_man = Updater.parse_version_manifest(
+    manifest_json:gsub("1%.3%.2", "1.3.4"))
+local merged2 = Updater.merge_results(fresh_man, newer_rel)
+eq(merged2.version, "1.3.4", "newer manifest wins")
+eq(merged2.sha256, "abc123", "manifest sha kept when manifest wins")
+-- 版本相同优先清单（带 sha256）
+local same_rel = Updater.parse_release(release_json:gsub("0%.3%.11", "1.3.2"))
+eq(Updater.merge_results(stale_man, same_rel).channel, "jsdelivr",
+    "equal versions prefer manifest")
+-- 单渠道失败用另一个；双失败 nil
+eq(Updater.merge_results(nil, newer_rel).version, "1.3.3")
+eq(Updater.merge_results(stale_man, nil).version, "1.3.2")
+eq(Updater.merge_results(nil, nil), nil)
 
 restore()
 print("updater_spec: OK")

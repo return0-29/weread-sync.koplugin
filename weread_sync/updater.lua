@@ -112,16 +112,44 @@ function Updater.parse_release(body)
     local version = tag:gsub("^%s*v", "")
     if version == "" then return nil, "release_missing_tag" end
     local asset = Updater.pick_asset(data)
+    local asset_name = asset and tostring(asset.name or "") or ""
+    local asset_url = asset and tostring(asset.browser_download_url or "") or ""
+    -- 下载候选：jsDelivr dist 包优先（CDN 刷新后最快），GitHub 资产
+    -- 经镜像回退。CDN 尚未刷新时 dist 包 404，自动落到镜像资产。
+    local download_urls = {}
+    if asset_name ~= "" then
+        for _, host in ipairs(CDN_HOSTS) do
+            download_urls[#download_urls + 1] = "https://" .. host .. DIST_PATH .. asset_name
+        end
+    end
+    if asset_url ~= "" then download_urls[#download_urls + 1] = asset_url end
     return {
         tag = tag,
         version = version,
         name = tostring(data.name or tag),
         notes = tostring(data.body or ""),
         html_url = tostring(data.html_url or ""),
-        download_url = asset and tostring(asset.browser_download_url or "") or "",
-        asset_name = asset and tostring(asset.name or "") or "",
+        download_url = download_urls[1] or asset_url,
+        download_urls = download_urls,
+        asset_name = asset_name,
         asset_size = tonumber(asset and asset.size or 0) or 0,
+        channel = "github",
     }
+end
+
+--- 合并两个渠道的检查结果，取版本较新者。jsDelivr 清单可能因 CDN
+--- 缓存/purge 限流而陈旧（曾停在旧版数小时），GitHub API 也可能
+--- 被墙；任一渠道失败时用另一个。版本相同时优先清单结果（带 sha256）。
+--- 两者皆 nil 时返回 nil。
+function Updater.merge_results(manifest_result, release_result)
+    if not manifest_result then return release_result end
+    if not release_result then return manifest_result end
+    local cmp = Updater.compare_versions(manifest_result.version, release_result.version)
+    if cmp >= 0 then return manifest_result end
+    -- GitHub 较新：清单的 sha256 对应旧包，不能用于校验新包；
+    -- 但把清单渠道信息保留在结果里便于诊断。
+    release_result.stale_manifest_version = manifest_result.version
+    return release_result
 end
 
 --- 解析 jsDelivr dist/version.json，返回与 parse_release 相同的结构。
@@ -312,8 +340,10 @@ local function curl_fetch_text_ipv4(url, timeout)
     return nil
 end
 
---- 后台检查更新：jsDelivr 清单优先，回退 GitHub API（镜像优先）。
---- 每候选超时 8 秒，回调 (result, err)。
+--- 后台检查更新：jsDelivr 清单与 GitHub API（镜像优先）双渠道都查，
+--- 合并取较新版本。只信清单会被 CDN 陈旧缓存骗过（清单停在旧版时
+--- 明明有新版却报「已是最新」）；只信 GitHub 又怕被墙。任一渠道
+--- 成功即可，两个都失败才报错。每候选超时 8 秒，回调 (result, err)。
 function Updater:checkAsync(callback)
     local api_url = self.api_url
     local timeout = math.min(tonumber(self.timeout) or 15, 8)
@@ -322,58 +352,74 @@ function Updater:checkAsync(callback)
         local http = require("socket.http")
         local ltn12 = require("ltn12")
         local socketutil = require("socketutil")
-        local last_err = "update_check_failed"
         local function acceptable(kind, body)
             if kind == "manifest" then
                 return body:find('"version"', 1, true) and body:find('"asset_name"', 1, true)
             end
             return body:find('"tag_name"', 1, true)
         end
-        for _, candidate in ipairs(candidates) do
-            local response = {}
-            local ok_req, res, code, _, err = HttpUtil.requestIPv4(http, socketutil, {
-                url = candidate.url,
-                method = "GET",
-                headers = { ["User-Agent"] = USER_AGENT, ["Accept"] = "application/json" },
-                sink = ltn12.sink.table(response),
-            }, timeout, timeout)
-            local body = table.concat(response)
-            if ok_req and HttpUtil.isOkStatus(code) and body ~= ""
-                and acceptable(candidate.kind, body) then
-                return { ok = true, body = body, code = code, kind = candidate.kind }
+        -- 按渠道分组：每渠道取第一个成功响应，渠道之间互不短路。
+        local bodies, errors = {}, {}
+        for _, kind in ipairs({ "manifest", "release" }) do
+            local last_err = "update_check_failed"
+            for _, candidate in ipairs(candidates) do
+                if candidate.kind == kind and not bodies[kind] then
+                    local response = {}
+                    local ok_req, res, code, _, err = HttpUtil.requestIPv4(http, socketutil, {
+                        url = candidate.url,
+                        method = "GET",
+                        headers = { ["User-Agent"] = USER_AGENT, ["Accept"] = "application/json" },
+                        sink = ltn12.sink.table(response),
+                    }, timeout, timeout)
+                    local body = table.concat(response)
+                    if ok_req and HttpUtil.isOkStatus(code) and body ~= ""
+                        and acceptable(kind, body) then
+                        bodies[kind] = body
+                    elseif not ok_req then
+                        last_err = tostring(res or "request_error")
+                    else
+                        last_err = tostring(err or ("HTTP " .. tostring(code)))
+                    end
+                end
             end
-            if not ok_req then
-                last_err = tostring(res or "request_error")
-            else
-                last_err = tostring(err or ("HTTP " .. tostring(code)))
+            -- LuaSocket 失败（如子进程 DNS/IPv6 异常）时 curl -4 兜底本渠道
+            if not bodies[kind] then
+                for _, candidate in ipairs(candidates) do
+                    if candidate.kind == kind and not bodies[kind] then
+                        local body = curl_fetch_text_ipv4(candidate.url, math.max(15, timeout))
+                        if body and acceptable(kind, body) then bodies[kind] = body end
+                    end
+                end
             end
+            errors[kind] = last_err
         end
-        -- LuaSocket 全部失败（如子进程 DNS/IPv6 异常）时，用系统 curl -4 再试一遍
-        for _, candidate in ipairs(candidates) do
-            local body = curl_fetch_text_ipv4(candidate.url, math.max(15, timeout))
-            if body and acceptable(candidate.kind, body) then
-                return { ok = true, body = body, code = 200, kind = candidate.kind }
+        if not bodies.manifest and not bodies.release then
+            local last_err = errors.release or errors.manifest or "update_check_failed"
+            if last_err:lower():find("name resolution", 1, true) then
+                last_err = "DNS 解析失败（请确认 Kindle Wi-Fi 已连接并稍后重试）：" .. last_err
             end
+            return { ok = false, err = last_err }
         end
-        if last_err:lower():find("name resolution", 1, true) then
-            last_err = "DNS 解析失败（请确认 Kindle Wi-Fi 已连接并稍后重试）：" .. last_err
-        end
-        return { ok = false, err = last_err }
+        return { ok = true, manifest_body = bodies.manifest, release_body = bodies.release }
     end, function(packet, err)
         if not packet then callback(nil, err or "update_check_failed"); return end
-        if not packet.ok or not packet.body then
+        if not packet.ok then
             callback(nil, packet.err or err or "update_check_failed")
             return
         end
-        local result, perr
-        if packet.kind == "manifest" then
-            result, perr = Updater.parse_version_manifest(packet.body)
-        else
-            result, perr = Updater.parse_release(packet.body)
+        local manifest_result, release_result, perr
+        if packet.manifest_body then
+            manifest_result, perr = Updater.parse_version_manifest(packet.manifest_body)
         end
-        if not result then callback(nil, perr); return end
+        if packet.release_body then
+            local rerr
+            release_result, rerr = Updater.parse_release(packet.release_body)
+            perr = perr or rerr
+        end
+        local result = Updater.merge_results(manifest_result, release_result)
+        if not result then callback(nil, perr or "update_check_failed"); return end
         callback(result)
-    end, math.max(120, timeout * #candidates * 2 + 15))
+    end, math.max(180, timeout * #candidates * 2 + 15))
 end
 
 local function zip_sha256_ok(path, expected)

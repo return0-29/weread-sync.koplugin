@@ -473,10 +473,17 @@ local function descriptors()
         action("weread_shelf", _("书架"), "nerd:F405", "dialog", function()
             return Bridge.call("showBookShelf")
         end),
-        action("weread_sync_now", _("手动同步当前书籍"), "nerd:E28B", "dialog", function()
+        action("weread_sync_upload", _("sync：本地→云端"), "nerd:F093", "dialog", function()
             local host = Bridge.readerHost()
             if not host then return false, "no_open_document" end
-            local ok, err = pcall(host.syncCurrentBook, host)
+            local ok, err = pcall(host.syncDirection, host, "upload")
+            if not ok then return false, err end
+            return true
+        end),
+        action("weread_sync_download", _("sync：云端→本地"), "nerd:F019", "dialog", function()
+            local host = Bridge.readerHost()
+            if not host then return false, "no_open_document" end
+            local ok, err = pcall(host.syncDirection, host, "download")
             if not ok then return false, err end
             return true
         end),

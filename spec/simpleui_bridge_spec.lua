@@ -111,9 +111,10 @@ Bridge = require("weread_sync/simpleui_bridge")
 assert(Bridge.isAvailable() == true)
 assert(Bridge.setup(1) == true)
 
--- All eight menu actions are exposed as quick actions.
+-- All menu actions are exposed as quick actions.
 local expected_ids = {
-    "weread_shelf", "weread_sync_now", "weread_auto_sync", "weread_api_key",
+    "weread_shelf", "weread_sync_upload", "weread_sync_download",
+    "weread_auto_sync", "weread_api_key",
     "weread_qr_login", "weread_web_status", "weread_unbind",
     "weread_local_progress",
 }
@@ -151,6 +152,10 @@ local host = {
     showBookShelf = function() calls.shelf_menu = (calls.shelf_menu or 0) + 1 end,
     showBookDetails = function() end,
     syncCurrentBook = function() calls.sync = (calls.sync or 0) + 1 end,
+    syncDirection = function(_, direction)
+        calls["sync_" .. tostring(direction)] =
+            (calls["sync_" .. tostring(direction)] or 0) + 1
+    end,
     configureApiKey = function() calls.api_key = (calls.api_key or 0) + 1 end,
     connectWeRead = function() calls.connect = (calls.connect or 0) + 1 end,
     showWebSessionStatus = function() end,
@@ -177,8 +182,10 @@ assert(calls.connect == 1, "the scan action must route through the unified conne
 
 -- Actions that need a document report the reason instead of raising.
 local before = #notifications
-qa_by_id["weread_sync_now"].execute({})
-assert(calls.sync == nil)
+assert(qa_by_id["weread_sync_upload"].label == "sync：本地→云端")
+assert(qa_by_id["weread_sync_download"].label == "sync：云端→本地")
+qa_by_id["weread_sync_upload"].execute({})
+assert(calls.sync_upload == nil)
 assert(#notifications == before + 1)
 assert(notifications[#notifications]:find("no_open_document", 1, true))
 

@@ -1925,7 +1925,7 @@ function WeReadSync:verifyPullLanding(snapshot, request_path, attempt)
         end
         if attempt >= 4 then
             self:stopPullProgress(nil, string.format(
-                _("未生效（当前 %.2f%%，云端 %.2f%%），请点「手动同步当前书籍」重试"),
+                _("未生效（当前 %.2f%%，云端 %.2f%%），请点「sync：云端→本地」重试"),
                 tonumber(current_pct) or 0, tonumber(cloud_pct) or 0))
             return
         end
@@ -1944,6 +1944,25 @@ function WeReadSync:verifyPullLanding(snapshot, request_path, attempt)
         end
         self:verifyPullLanding(snapshot, request_path, attempt + 1)
     end)
+end
+
+--- Explicit directional sync from menu / SimpleUI quick actions.
+--- direction: "upload" (本地→云端) or "download" (云端→本地).
+--- Direct action, no direction-choice dialog.
+function WeReadSync:syncDirection(direction)
+    if not self.ui or not self.ui.document then
+        self:showInfo(_("请先打开一本书，再同步进度。"))
+        return false
+    end
+    if direction == "download" then
+        self:startPullProgress()
+        self:syncCurrentBook({ explicit_cloud_pull = true })
+        return true
+    elseif direction == "upload" then
+        self:syncCurrentBook({ force_upload = true, suppress_checkpoint = true })
+        return true
+    end
+    return false
 end
 
 function WeReadSync:syncCurrentBook(options)
@@ -2020,7 +2039,11 @@ function WeReadSync:syncCurrentBook(options)
     local busy
     if not automatic and not options.explicit_cloud_pull
         and not options.open_choice then
-        busy = self:showBusyDialog(_("正在同步当前书籍"), _("正在检查绑定与云端进度……"))
+        if options.force_upload then
+            busy = self:showBusyDialog(_("正在上传本地进度"), _("正在同步到微信读书……"))
+        else
+            busy = self:showBusyDialog(_("正在同步当前书籍"), _("正在检查绑定与云端进度……"))
+        end
     end
     local function inspect_done(snapshot, err)
         if busy then busy.close(); busy = nil end
@@ -2048,7 +2071,43 @@ function WeReadSync:syncCurrentBook(options)
                 end)
                 return
             end
-            if options.open_choice then
+            if options.force_upload then
+            -- Explicit "sync：本地→云端": local wins unconditionally.
+            if not Cookie.hasLogin(self.settings:getWebCookies()) then
+                self:showInfo(_("上传本地进度需要先完成 Web Reader 扫码登录。"))
+                resumeAutoSyncAfterCheckpoint()
+                return
+            end
+            local up_busy = self:showBusyDialog(_("正在上传本地进度"), _("正在同步到微信读书……"))
+            local ok_res = pcall(self.sync_manager.resolve,
+                self.sync_manager, self.ui, snapshot, "use_local",
+                function(res, res_err)
+                    if up_busy then up_busy.close() end
+                    if res and res.action == "uploaded" then
+                        self.settings:clearPendingCheckpoint(request_path)
+                        self:removePendingUpload(res.book_id or snapshot.book_id)
+                        self:recordLastSync("uploaded", res.percent)
+                        self:recordLastSyncedPosition(
+                            res.book_id or snapshot.book_id,
+                            snapshot.local_position)
+                        self:showInfo(string.format(
+                            _("本地进度已同步到云端 %.2f%%"),
+                            tonumber(res.percent)
+                                or snapshot.local_position.percent))
+                    else
+                        self:showInfo(string.format(
+                            _("上传失败：%s"), tostring(res_err or "unknown")))
+                    end
+                    resumeAutoSyncAfterCheckpoint()
+                end)
+            if not ok_res then
+                if up_busy then up_busy.close() end
+                self:showInfo(_("上传失败，请重试。"))
+                resumeAutoSyncAfterCheckpoint()
+            end
+            return
+        end
+        if options.open_choice then
                 pullDiag(self.settings, "open-choice inspect failed: %s",
                     err_text)
                 resumeAutoSyncAfterCheckpoint()
@@ -2086,7 +2145,11 @@ function WeReadSync:syncCurrentBook(options)
             return
         end
         if snapshot.status == "same" then
-            if options.explicit_cloud_pull then
+            if options.force_upload then
+                self:showInfo(string.format(
+                    _("本地进度已同步到云端 %.2f%%"),
+                    snapshot.local_position.percent))
+            elseif options.explicit_cloud_pull then
                 self:stopPullProgress(
                     snapshot.cloud_position_percent or snapshot.cloud_percent)
             elseif not automatic and not options.quiet_if_same then
@@ -2129,13 +2192,13 @@ function WeReadSync:syncCurrentBook(options)
                         pullDiag(self.settings, "explicit pull failed: %s",
                             tostring(res_err))
                         self:stopPullProgress(nil, string.format(
-                            _("%s，请重试手动同步"),
+                            _("%s，请重试 sync：云端→本地"),
                             tostring(res_err or "unknown")))
                     end
                     resumeAutoSyncAfterCheckpoint()
                 end)
             if not ok_res then
-                self:stopPullProgress(nil, _("请重试手动同步"))
+                self:stopPullProgress(nil, _("请重试 sync：云端→本地"))
                 resumeAutoSyncAfterCheckpoint()
             end
             return
@@ -2626,8 +2689,12 @@ function WeReadSync:addToMainMenu(menu_items)
                 callback = function() self:showWebSessionStatus() end,
             },
             {
-                text = _("手动同步当前书籍"),
-                callback = function() self:syncCurrentBook() end,
+                text = _("sync：本地→云端"),
+                callback = function() self:syncDirection("upload") end,
+            },
+            {
+                text = _("sync：云端→本地"),
+                callback = function() self:syncDirection("download") end,
             },
             {
                 text = _("补传离线进度"),

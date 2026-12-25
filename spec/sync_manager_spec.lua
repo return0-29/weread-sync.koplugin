@@ -166,6 +166,17 @@ assert(manager:resolve(changed_ui, snapshot, "use_local", function(value, err)
 end) == false)
 assert(changed_result == nil and changed_err == "document_changed")
 
+-- use_cloud is not vetoed by local drift during slow pagination:
+-- cloud wins even if local percent moved after inspect.
+ui.page = 90
+local drift_result, drift_err
+manager:resolve(ui, snapshot, "use_cloud", function(value, err)
+    drift_result, drift_err = value, err
+end)
+assert(drift_result and drift_result.action == "downloaded",
+    tostring(drift_err))
+ui.page = 85
+
 ui.page = 90
 local stale_result, stale_err
 assert(manager:resolve(ui, snapshot, "use_local", function(value, err)

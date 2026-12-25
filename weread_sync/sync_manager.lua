@@ -296,7 +296,12 @@ function SyncManager:resolve(ui, snapshot, choice, callback)
         callback(nil, "document_changed")
         return false
     end
-    if math.abs(current_position.percent - snapshot.local_position.percent) > 0.01 then
+    -- use_cloud must not be vetoed by local drift: on slow e-ink the
+    -- document keeps paginating/restoring after inspect, so the local
+    -- percent legitimately moves before resolve. Cloud wins anyway.
+    -- use_local keeps the strict guard (never upload a stale position).
+    if choice ~= "use_cloud"
+        and math.abs(current_position.percent - snapshot.local_position.percent) > 0.01 then
         callback(nil, "local_position_changed")
         return false
     end

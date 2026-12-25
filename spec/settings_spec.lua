@@ -34,4 +34,11 @@ settings:unbindBook("D:/book.epub")
 assert(settings:getBookBinding("D:/book.epub") == nil)
 assert(settings:getPendingCheckpoint("D:/book.epub") == nil)
 
+-- Pending open-sync intent persists across plugin reload.
+settings:setPendingOpenSync({ file_path = "D:/book.epub", expires_at = 9999999999 })
+assert(settings:getPendingOpenSync().file_path == "D:/book.epub")
+assert(settings:clearPendingOpenSync() == true)
+assert(settings:getPendingOpenSync() == nil)
+assert(settings:clearPendingOpenSync() == false)
+
 print("settings_spec: OK")

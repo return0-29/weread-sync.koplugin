@@ -109,6 +109,30 @@ function Settings:clearPendingCheckpoint(file_path)
     end)
     return removed
 end
+-- Explicit "打开并拉取云端进度" intent. Persisted (not a module local)
+-- because KOReader dofile()s main.lua again when ReaderUI opens, wiping
+-- in-memory state set from the FileManager/shelf instance.
+function Settings:setPendingOpenSync(intent)
+    assert(type(intent) == "table"
+        and type(intent.file_path) == "string" and intent.file_path ~= "",
+        "pending open sync intent is required")
+    self:set("pending_open_sync", {
+        file_path = intent.file_path,
+        expires_at = tonumber(intent.expires_at) or (os.time() + 120),
+    })
+end
+
+function Settings:getPendingOpenSync()
+    local intent = self:get("pending_open_sync", nil)
+    return type(intent) == "table" and intent or nil
+end
+
+function Settings:clearPendingOpenSync()
+    if self:get("pending_open_sync", nil) == nil then return false end
+    self:set("pending_open_sync", nil)
+    return true
+end
+
 function Settings:unbindBook(file_path)
     local updated = self:update("book_bindings", function(bindings)
         bindings[file_path] = nil

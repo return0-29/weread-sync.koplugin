@@ -25,6 +25,7 @@ local SyncManager = require("weread_sync/sync_manager")
 local Identity = require("weread_sync/identity")
 local AutoSync = require("weread_sync/auto_sync")
 local Checkpoint = require("weread_sync/checkpoint")
+local OpenChoice = require("weread_sync/open_choice")
 local ShelfBooks = require("weread_sync/shelf_books")
 local ShelfView = require("weread_sync/shelf_view")
 local LocalShelf = require("weread_sync/local_shelf")
@@ -37,6 +38,19 @@ local WeReadSync = WidgetContainer:extend{
 }
 
 local pending_open_sync = nil -- { file_path = string, expires_at = number }
+-- NOTE: module locals do NOT survive opening a book: KOReader dofile()s
+-- main.lua again for the ReaderUI instance, wiping state set from the
+-- FileManager/shelf instance. The explicit-pull intent is therefore
+-- persisted in settings (pending_open_sync) and read back onReaderReady.
+
+local function pullDiag(settings, fmt, ...)
+    local msg = string.format("WeReadSync PULL " .. fmt, ...)
+    if settings and settings:get("diag_log", false) == true then
+        logger.warn(msg)
+    else
+        logger.info(msg)
+    end
+end
 
 local AUTO_SYNC_PROFILES = {
     conservative = {
@@ -217,15 +231,27 @@ function WeReadSync:onReaderReady()
     end
     self.auto_sync:setEnabled(self.settings:get("auto_sync", false) == true)
 
-    if pending_open_sync and pending_open_sync.file_path == file_path
-        and os.time() <= (pending_open_sync.expires_at or 0) then
+    local intent = pending_open_sync or self.settings:getPendingOpenSync()
+    if intent then
+        local valid, why = OpenChoice.intentValid(intent, file_path, os.time())
+        pullDiag(self.settings, "open intent valid=%s why=%s file=%s",
+            tostring(valid), tostring(why), tostring(file_path))
+        if not valid and why ~= "path_mismatch" then
+            self.settings:clearPendingOpenSync()
+            pending_open_sync = nil
+        end
+        if valid then
         -- Explicit "打开并拉取云端进度": the cloud pull supersedes any
         -- local close checkpoint. Consume it so neither this handler
         -- nor syncCurrentBook pops the checkpoint choice dialog.
         pending_open_sync = nil
+        self.settings:clearPendingOpenSync()
         self.settings:clearPendingCheckpoint(file_path)
         local resume_auto = self.settings:get("auto_sync", false) == true
         UIManager:nextTick(function()
+            -- Start after reader UI settles; a dialog shown during
+            -- onReaderReady can be discarded by the UI switch.
+            self:startPullProgress()
             self:syncCurrentBook({
                 resume_auto_sync = resume_auto,
                 checkpoint_resolved = true,
@@ -234,6 +260,7 @@ function WeReadSync:onReaderReady()
             })
         end)
         return
+        end
     end
 
     local pending = self.settings:getPendingCheckpoint(file_path)
@@ -280,6 +307,33 @@ function WeReadSync:onReaderReady()
                 -- Trivial drift: silently keep current position.
                 self.settings:clearPendingCheckpoint(file_path)
             end
+        end
+    end
+    -- User-requested open behavior (default ON): every time a bound
+    -- book opens, compare local vs cloud; on a real difference let
+    -- the user choose. Runs once per document open; explicit pull
+    -- above already returned, checkpoint prompt above returns too.
+    if self.settings:get("open_choice_prompt", true) ~= false
+        and self.settings:get("api_key", "") ~= ""
+        and self.settings:getBookBinding(file_path)
+        and NetworkMgr:isOnline() then
+        local key = file_path .. "@" .. tostring(self.sync_generation)
+        if self._open_choice_key ~= key then
+            self._open_choice_key = key
+            pullDiag(self.settings, "open-choice check file=%s", file_path)
+            self:startAutoSyncForCurrentBook(true)
+            local resume_auto = self.settings:get("auto_sync", false) == true
+            UIManager:scheduleIn(0.5, function()
+                if self.ui and self.ui.document
+                    and self.ui.document.file == file_path then
+                    self:syncCurrentBook({
+                        open_choice = true,
+                        quiet_if_same = true,
+                        resume_auto_sync = resume_auto,
+                    })
+                end
+            end)
+            return
         end
     end
     self:startAutoSyncForCurrentBook()
@@ -840,6 +894,40 @@ function WeReadSync:showBusyDialog(title, subtitle)
     }
 end
 
+-- Pull progress indicator: visible from tap until anchor landing.
+-- The pull itself can take a while on Kindle (open + paginate + fetch
+-- + anchor search); without feedback users think nothing happened.
+function WeReadSync:startPullProgress()
+    pullDiag(self.settings, "pull progress start busy=%s",
+        tostring(self._pull_busy ~= nil))
+    if self._pull_busy then return end
+    self._pull_busy = self:showBusyDialog(
+        _("正在拉取云端进度"), _("正在定位云端阅读位置，请稍候……"))
+    local token = {}
+    self._pull_busy_token = token
+    UIManager:scheduleIn(60, function()
+        if self._pull_busy_token == token and self._pull_busy then
+            self:stopPullProgress(nil, _("拉取超时"))
+        end
+    end)
+end
+
+function WeReadSync:stopPullProgress(success_percent, err)
+    pullDiag(self.settings, "pull progress stop success=%s err=%s",
+        tostring(success_percent), tostring(err))
+    local busy = self._pull_busy
+    self._pull_busy = nil
+    self._pull_busy_token = nil
+    if busy then busy.close() end
+    if success_percent ~= nil then
+        self:showInfo(string.format(
+            _("✓ 已拉取到云端进度 %.2f%%"), tonumber(success_percent) or 0), 2.5)
+    elseif err ~= nil then
+        self:showInfo(string.format(
+            _("拉取云端进度失败：%s"), tostring(err)), 4)
+    end
+end
+
 -- Unified authorization entry point: one QR scan authenticates the Web Reader
 -- session and obtains the official Skills API Key. Fallback for manual pasting
 -- remains available via configureApiKey.
@@ -957,6 +1045,7 @@ function WeReadSync:openLinkedBookAndSync(file_path)
         if active_plugin.settings then
             active_plugin.settings:clearPendingCheckpoint(file_path)
         end
+        active_plugin:startPullProgress()
         UIManager:nextTick(function()
             active_plugin:syncCurrentBook({
                 checkpoint_resolved = true,
@@ -971,11 +1060,19 @@ function WeReadSync:openLinkedBookAndSync(file_path)
         file_path = file_path,
         -- Slow e-ink devices can take a while to open a book; keep the
         -- explicit-pull intent alive long enough to reach onReaderReady.
-        expires_at = os.time() + 120,
+        expires_at = os.time() + 300,
     }
+    -- Persist: ReaderUI reloads this module via dofile(), so the
+    -- in-memory copy above is gone by onReaderReady on Kindle.
+    self.settings:setPendingOpenSync(pending_open_sync)
+    pullDiag(self.settings, "open-and-pull requested file=%s", file_path)
+    -- Immediate tap feedback; the progress dialog takes over once the
+    -- reader is ready (widgets do not survive the UI switch).
+    self:showInfo(_("正在拉取云端进度，正在打开书籍……"), 2)
     local ok, err = pcall(ReaderUI.showReader, ReaderUI, file_path)
     if not ok then
         pending_open_sync = nil
+        self.settings:clearPendingOpenSync()
         logger.err("WeReadSync: failed to open reader", tostring(err))
         self:showInfo(_("无法打开书籍：") .. tostring(err))
     end
@@ -1699,7 +1796,11 @@ function WeReadSync:showSyncChoiceDialog(snapshot, on_resolved)
         callback_called = true
         local ok, display_err = pcall(function()
             if not result then
-                self:showInfo(_("同步操作失败：") .. tostring(err))
+                if self._pull_busy then
+                    self:stopPullProgress(nil, tostring(err))
+                else
+                    self:showInfo(_("同步操作失败：") .. tostring(err))
+                end
             elseif result.action == "uploaded" then
                 if snapshot.file_path then
                     self.settings:clearPendingCheckpoint(snapshot.file_path)
@@ -1724,10 +1825,9 @@ function WeReadSync:showSyncChoiceDialog(snapshot, on_resolved)
                     self:recordLastSyncedPosition(result.book_id or snapshot.book_id, jumped_pos)
                 end
                 self:removePendingUpload(result.book_id or snapshot.book_id)
-                self:showInfo(string.format(
-                    _("已跳转到微信读书云端进度：%.2f%%。"),
-                    result.percent
-                ))
+                -- progress dialog dismisses + success toast in
+                -- verifyPullLanding once the jump actually lands
+                self:verifyPullLanding(snapshot, snapshot.file_path)
             else
                 self:showInfo(_("已暂不处理，本地和云端进度均未修改。"))
             end
@@ -1748,6 +1848,8 @@ function WeReadSync:showSyncChoiceDialog(snapshot, on_resolved)
         end
         if choice == "use_local" then
             resolve_progress = self:showBusyDialog(_("正在上传本地进度"), _("正在同步到微信读书……"))
+        elseif choice == "use_cloud" then
+            self:startPullProgress()
         end
         local ok, started = pcall(self.sync_manager.resolve,
             self.sync_manager, ui, snapshot, choice, on_result)
@@ -1798,6 +1900,50 @@ function WeReadSync:showSyncChoiceDialog(snapshot, on_resolved)
         buttons = buttons,
     }
     UIManager:show(dialog)
+end
+
+-- After a cloud pull jump, verify the document actually moved. Slow
+-- e-ink pagination can swallow GotoLink/GotoPercent issued too early;
+-- retry the jump a few times, then toast the reason instead of
+-- silently leaving the reader on page 1.
+function WeReadSync:verifyPullLanding(snapshot, request_path, attempt)
+    attempt = attempt or 1
+    local cloud_pct = tonumber(snapshot.cloud_position_percent
+        or snapshot.cloud_percent)
+    UIManager:scheduleIn(0.8, function()
+        if not self.ui or not self.ui.document
+            or self.ui.document.file ~= request_path then return end
+        local pos = Position.fromUI(self.ui)
+        local current_pct = pos and pos.percent
+        pullDiag(self.settings,
+            "landing check attempt=%d current=%s cloud=%s page=%s",
+            attempt, tostring(current_pct), tostring(cloud_pct),
+            tostring(pos and pos.current_page))
+        if OpenChoice.landed(current_pct, cloud_pct) then
+            self:stopPullProgress(cloud_pct)
+            return
+        end
+        if attempt >= 4 then
+            self:stopPullProgress(nil, string.format(
+                _("未生效（当前 %.2f%%，云端 %.2f%%），请点「手动同步当前书籍」重试"),
+                tonumber(current_pct) or 0, tonumber(cloud_pct) or 0))
+            return
+        end
+        -- Retry: anchor xpointer first, then fraction, then page.
+        local jumped = false
+        if snapshot.cloud_anchor and snapshot.cloud_anchor.xpointer then
+            jumped = Position.gotoXPointer(self.ui,
+                snapshot.cloud_anchor.xpointer) == true
+        end
+        if not jumped and snapshot.cloud_fraction then
+            jumped = Position.gotoFraction(self.ui,
+                snapshot.cloud_fraction) == true
+        end
+        if not jumped and snapshot.cloud_target_page then
+            Position.gotoPage(self.ui, snapshot.cloud_target_page)
+        end
+        self:verifyPullLanding(snapshot, request_path, attempt + 1)
+    end)
 end
 
 function WeReadSync:syncCurrentBook(options)
@@ -1872,7 +2018,8 @@ function WeReadSync:syncCurrentBook(options)
     -- page tracking without scheduling a duplicate initial cloud inspection.
     resumeAutoSyncAfterCheckpoint()
     local busy
-    if not automatic and not options.explicit_cloud_pull then
+    if not automatic and not options.explicit_cloud_pull
+        and not options.open_choice then
         busy = self:showBusyDialog(_("正在同步当前书籍"), _("正在检查绑定与云端进度……"))
     end
     local function inspect_done(snapshot, err)
@@ -1884,7 +2031,32 @@ function WeReadSync:syncCurrentBook(options)
             return
         end
         if not snapshot then
-            if not automatic then
+            local err_text = tostring(err or "")
+            if (options.explicit_cloud_pull or options.open_choice)
+                and err_text:find("busy", 1, true)
+                and (options.retry_count or 0) < 3 then
+                pullDiag(self.settings, "inspect busy, retry %d",
+                    (options.retry_count or 0) + 1)
+                local retry_options = {}
+                for k, v in pairs(options) do retry_options[k] = v end
+                retry_options.retry_count = (options.retry_count or 0) + 1
+                UIManager:scheduleIn(2, function()
+                    if self.ui and self.ui.document
+                        and self.ui.document.file == request_path then
+                        self:syncCurrentBook(retry_options)
+                    end
+                end)
+                return
+            end
+            if options.open_choice then
+                pullDiag(self.settings, "open-choice inspect failed: %s",
+                    err_text)
+                resumeAutoSyncAfterCheckpoint()
+                return
+            end
+            if options.explicit_cloud_pull then
+                self:stopPullProgress(nil, tostring(err or "unknown"))
+            elseif not automatic then
                 local err_str = tostring(err or "")
                 if err_str:find("network_error", 1, true)
                     or err_str:find("wantread", 1, true)
@@ -1898,19 +2070,26 @@ function WeReadSync:syncCurrentBook(options)
             return
         end
         if snapshot.status == "unbound" then
-            if not automatic then self:showInfo(_("当前本地书籍尚未关联微信读书书籍，请到书架里选择并关联。")) end
+            if options.explicit_cloud_pull then
+                self:stopPullProgress(nil, _("当前书籍尚未关联"))
+            elseif not automatic then self:showInfo(_("当前本地书籍尚未关联微信读书书籍，请到书架里选择并关联。")) end
             resumeAutoSyncAfterCheckpoint()
             return
         end
         if snapshot.status == "file_changed" then
-            if not automatic then
+            if options.explicit_cloud_pull then
+                self:stopPullProgress(nil, _("书籍文件已变化，请重新绑定"))
+            elseif not automatic then
                 self:showInfo(_("检测到当前路径下的书籍文件内容与绑定时不同。为防止把进度同步到错误书籍，请重新绑定当前文件。"))
             end
             resumeAutoSyncAfterCheckpoint()
             return
         end
         if snapshot.status == "same" then
-            if not automatic and not options.quiet_if_same then
+            if options.explicit_cloud_pull then
+                self:stopPullProgress(
+                    snapshot.cloud_position_percent or snapshot.cloud_percent)
+            elseif not automatic and not options.quiet_if_same then
                 self:showInfo(string.format(
                     _("本地与云端进度差异不超过 %.2f 个百分点，无需同步。\n本地：%.2f%%\n云端：%.2f%%"),
                     snapshot.tolerance,
@@ -1924,9 +2103,19 @@ function WeReadSync:syncCurrentBook(options)
         if options.explicit_cloud_pull and snapshot.cloud_progress_available then
             -- User already chose "打开并拉取云端进度": cloud wins
             -- unconditionally, no choice dialog, land on the anchor.
+            pullDiag(self.settings,
+                "explicit pull resolve cloud=%s local=%s source=%s anchor_page=%s",
+                tostring(snapshot.cloud_position_percent),
+                tostring(snapshot.local_position
+                    and snapshot.local_position.percent),
+                tostring(snapshot.cloud_position_source),
+                tostring(snapshot.cloud_anchor
+                    and snapshot.cloud_anchor.page))
             local ok_res = pcall(self.sync_manager.resolve,
-                self.sync_manager, self.ui, snapshot, "use_cloud", function(res)
+                self.sync_manager, self.ui, snapshot, "use_cloud",
+                function(res, res_err)
                     if res and res.action == "downloaded" then
+                        self:verifyPullLanding(snapshot, request_path)
                         self.settings:clearPendingCheckpoint(request_path)
                         self:removePendingUpload(res.book_id or snapshot.book_id)
                         self:recordLastSync("downloaded", res.percent)
@@ -1935,16 +2124,36 @@ function WeReadSync:syncCurrentBook(options)
                             self:recordLastSyncedPosition(
                                 res.book_id or snapshot.book_id, jumped)
                         end
-                        self:showBottomHint(string.format(
-                            _("✓ 已拉取云端进度 %.2f%%"),
-                            tonumber(res.percent) or 0), 2.5)
+                        -- success toast comes from verifyPullLanding
                     else
-                        self:showInfo(_("拉取云端进度失败，请重试手动同步。"))
+                        pullDiag(self.settings, "explicit pull failed: %s",
+                            tostring(res_err))
+                        self:stopPullProgress(nil, string.format(
+                            _("%s，请重试手动同步"),
+                            tostring(res_err or "unknown")))
                     end
                     resumeAutoSyncAfterCheckpoint()
                 end)
             if not ok_res then
-                self:showInfo(_("拉取云端进度失败，请重试手动同步。"))
+                self:stopPullProgress(nil, _("请重试手动同步"))
+                resumeAutoSyncAfterCheckpoint()
+            end
+            return
+        end
+        if options.open_choice then
+            local cloud_pct = tonumber(snapshot.cloud_position_percent
+                or snapshot.cloud_percent)
+            local local_pct = tonumber(snapshot.local_position
+                and snapshot.local_position.percent)
+            local decision = snapshot.cloud_progress_available
+                and OpenChoice.decide(local_pct, cloud_pct) or "quiet"
+            pullDiag(self.settings,
+                "open-choice local=%s cloud=%s decision=%s",
+                tostring(local_pct), tostring(cloud_pct), decision)
+            if decision == "prompt" then
+                self:showSyncChoiceDialog(snapshot,
+                    resumeAutoSyncAfterCheckpoint)
+            else
                 resumeAutoSyncAfterCheckpoint()
             end
             return
@@ -2464,6 +2673,19 @@ function WeReadSync:addToMainMenu(menu_items)
                         end,
                     },
                 },
+            },
+            {
+                text = _("打开书籍时选择本地/云端进度"),
+                checked_func = function()
+                    return self.settings:get("open_choice_prompt", true) ~= false
+                end,
+                callback = function()
+                    local on = self.settings:get("open_choice_prompt", true) ~= false
+                    self.settings:set("open_choice_prompt", not on)
+                    self:showInfo(not on
+                        and _("已开启：打开已绑定书籍时，本地与云端进度不一致会让你选择。")
+                        or _("已关闭打开书籍时的进度选择提示。"))
+                end,
             },
             {
                 text = _("解除当前书籍绑定"),

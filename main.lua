@@ -1990,7 +1990,7 @@ function WeReadSync:checkForUpdates(manual)
     end
     local busy
     if manual then
-        busy = self:showBusyDialog(_("检查更新"), _("正在连接 GitHub 获取最新版本……"))
+        busy = self:showBusyDialog(_("检查更新"), _("正在连接更新服务器获取最新版本……"))
     end
     local started, start_err = pcall(self.updater.checkAsync, self.updater, function(result, err)
         if busy then busy.close() end

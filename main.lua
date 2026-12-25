@@ -219,10 +219,19 @@ function WeReadSync:onReaderReady()
 
     if pending_open_sync and pending_open_sync.file_path == file_path
         and os.time() <= (pending_open_sync.expires_at or 0) then
+        -- Explicit "打开并拉取云端进度": the cloud pull supersedes any
+        -- local close checkpoint. Consume it so neither this handler
+        -- nor syncCurrentBook pops the checkpoint choice dialog.
         pending_open_sync = nil
+        self.settings:clearPendingCheckpoint(file_path)
         local resume_auto = self.settings:get("auto_sync", false) == true
         UIManager:nextTick(function()
-            self:syncCurrentBook({ resume_auto_sync = resume_auto })
+            self:syncCurrentBook({
+                resume_auto_sync = resume_auto,
+                checkpoint_resolved = true,
+                suppress_checkpoint = true,
+                explicit_cloud_pull = true,
+            })
         end)
         return
     end
@@ -242,10 +251,33 @@ function WeReadSync:onReaderReady()
             else
                 local current = Position.fromUI(self.ui)
                 if not current then return end
-                if Checkpoint.needsRestore(pending, current, 0.01) then
-                    self:showCheckpointChoiceDialog(pending, current)
+                if Checkpoint.decide(pending, current) == "prompt" then
+                    -- Prompt at most once per book open, even if
+                    -- onReaderReady fires again after "稍后决定".
+                    local prompt_key = file_path .. "@"
+                        .. tostring(pending.saved_at or pending.percent or "")
+                    if self._checkpoint_prompt_key ~= prompt_key then
+                        self._checkpoint_prompt_key = prompt_key
+                        if self.settings:get("api_key", "") ~= ""
+                            and NetworkMgr:isOnline() then
+                            -- Genuine conflict on normal open: present
+                            -- 本地进度 vs 云端进度 with clear choices
+                            -- instead of checkpoint wording alone.
+                            local resume_auto = self.settings:get("auto_sync", false) == true
+                            UIManager:nextTick(function()
+                                self:syncCurrentBook({
+                                    checkpoint_deferred = true,
+                                    quiet_if_same = true,
+                                    resume_auto_sync = resume_auto,
+                                })
+                            end)
+                        else
+                            self:showCheckpointChoiceDialog(pending, current)
+                        end
+                    end
                     return
                 end
+                -- Trivial drift: silently keep current position.
                 self.settings:clearPendingCheckpoint(file_path)
             end
         end
@@ -439,7 +471,7 @@ function WeReadSync:hasProgressChangedSinceLastRecord(book_id, position)
     return true
 end
 
-function WeReadSync:flushPendingUploads()
+function WeReadSync:flushPendingUploads(silent)
     local q = self.settings:get("pending_uploads", {})
     if type(q) ~= "table" then return end
     local items = {}
@@ -449,24 +481,26 @@ function WeReadSync:flushPendingUploads()
         end
     end
     if #items == 0 then
-        self:showInfo(_("没有待补传的离线进度。"))
+        if not silent then self:showInfo(_("没有待补传的离线进度。")) end
         return
     end
     if not NetworkMgr:isOnline() then
-        NetworkMgr:promptWifiOn()
-        self:showInfo(_("当前未连接网络，请联网后再补传。"))
+        if not silent then
+            NetworkMgr:promptWifiOn()
+            self:showInfo(_("当前未连接网络，请联网后再补传。"))
+        end
         return
     end
     if not Cookie.hasLogin(self.settings:getWebCookies()) then
-        self:showInfo(_("请先完成 Web Reader 扫码登录再补传进度。"))
+        if not silent then self:showInfo(_("请先完成 Web Reader 扫码登录再补传进度。")) end
         return
     end
     if self.uploader and self.uploader.busy then
-        self:showInfo(_("当前有上传任务正在进行，请稍后再补传。"))
+        if not silent then self:showInfo(_("当前有上传任务正在进行，请稍后再补传。")) end
         return
     end
 
-    local busy = self:showBusyDialog(_("正在补传进度"), string.format(_("共 %d 本待上传……"), #items))
+    local busy = not silent and self:showBusyDialog(_("正在补传进度"), string.format(_("共 %d 本待上传……"), #items)) or nil
     local ok_count, fail_count = 0, 0
     local idx = 0
     local function next_item()
@@ -474,16 +508,24 @@ function WeReadSync:flushPendingUploads()
         local item = items[idx]
         if not item then
             if busy then busy.close() end
-            self:showInfo(string.format(_("离线进度补传完成：成功 %d 本，失败 %d 本。"), ok_count, fail_count))
+            if not silent then
+                self:showInfo(string.format(_("离线进度补传完成：成功 %d 本，失败 %d 本。"), ok_count, fail_count))
+            end
             return
         end
         local started = pcall(self.uploader.upload, self.uploader, item.book_id, item.position, function(result, err)
             if result then
                 ok_count = ok_count + 1
                 self:removePendingUpload(item.book_id)
+                self:recordLastSyncedPosition(item.book_id, item.position)
+                self:recordLastSync("uploaded",
+                    tonumber(result.progress) or tonumber(item.position.percent))
+                if item.position.file_path then
+                    self.settings:clearPendingCheckpoint(item.position.file_path)
+                end
             elseif err == "upload_busy" then
                 if busy then busy.close() end
-                self:showInfo(_("当前有上传任务正在进行，请稍后再补传。"))
+                if not silent then self:showInfo(_("当前有上传任务正在进行，请稍后再补传。")) end
                 return
             else
                 fail_count = fail_count + 1
@@ -516,100 +558,44 @@ function WeReadSync:checkPendingUploads(manual)
         self:flushPendingUploads()
         return
     end
-    if not NetworkMgr:isOnline() or not Cookie.hasLogin(self.settings:getWebCookies()) then
-        return
+    -- Background: silently flush when possible, never pop a dialog.
+    if NetworkMgr:isOnline() and Cookie.hasLogin(self.settings:getWebCookies()) then
+        self:flushPendingUploads(true)
     end
-    if self._pending_upload_dialog_open then
-        return
-    end
-    local dialog
-    dialog = ButtonDialog:new{
-        title = string.format(_("检测到 %d 本书有离线期间未上传的进度，是否立即补传？"), count),
-        buttons = {
-            {{
-                text = _("立即补传"),
-                callback = function()
-                    self._pending_upload_dialog_open = false
-                    UIManager:close(dialog)
-                    self:flushPendingUploads()
-                end,
-            }},
-            {{
-                text = _("清空队列"),
-                callback = function()
-                    self._pending_upload_dialog_open = false
-                    UIManager:close(dialog)
-                    self.settings:set("pending_uploads", {})
-                    self:showInfo(_("已清空待上传队列。"))
-                end,
-            }},
-            {{
-                text = _("稍后"),
-                callback = function()
-                    self._pending_upload_dialog_open = false
-                    UIManager:close(dialog)
-                end,
-            }},
-        },
-    }
-    local original_on_close = dialog.onCloseWidget
-    dialog.onCloseWidget = function(widget)
-        self._pending_upload_dialog_open = false
-        if original_on_close then original_on_close(widget) end
-    end
-    self._pending_upload_dialog_open = true
-    UIManager:show(dialog)
 end
 
-function WeReadSync:promptUploadOnClose(title, book_id, position, uploader, settings)
-    if not uploader or not position or tostring(book_id or "") == "" then return end
-    if not NetworkMgr:isOnline() or not Cookie.hasLogin(settings:getWebCookies()) then return end
+-- On book close the latest local progress syncs to cloud silently:
+-- no dialog. The checkpoint written in onCloseDocument is only a
+-- fallback; it is cleared on successful upload and kept (with the
+-- pending-upload queue) when the upload fails.
+function WeReadSync:silentUploadOnClose(title, book_id, position, uploader, settings)
+    if not uploader or not position or tostring(book_id or "") == "" then
+        self:enqueuePendingUpload(book_id, title, position)
+        return
+    end
     local percent = tonumber(position.percent) or ((tonumber(position.fraction) or 0) * 100)
-    local dialog
-    local dialog_title = string.format(
-        _("已关闭《%s》\n当前本地进度：%.2f%%\n是否将进度上传到微信读书云端？"),
-        tostring(title or book_id),
-        percent
-    )
-    dialog = ButtonDialog:new{
-        title = dialog_title,
-        buttons = {
-            {{
-                text = _("上传进度到云端"),
-                callback = function()
-                    UIManager:close(dialog)
-                    local busy = self:showBusyDialog(_("正在上传本地进度"), _("正在同步到微信读书云端……"))
-                    local elapsed = self.sync_manager
-                        and self.sync_manager:elapsedReadingSeconds(position.file_path) or 0
-                    position.elapsed_seconds = elapsed
-                    local started, start_err = pcall(uploader.upload, uploader, book_id, position, function(result, err)
-                        if busy then busy.close() end
-                        if not result then
-                            self:enqueuePendingUpload(book_id, title, position)
-                            self:showInfo(_("上传进度失败（已加入离线补传队列）：") .. tostring(err), 2.5)
-                            return
-                        end
-                        self:removePendingUpload(book_id)
-                        self:recordLastSyncedPosition(book_id, position)
-                        self:showInfo(string.format(
-                            _("已上传《%s》进度到微信读书云端。\n当前进度：%.2f%%"),
-                            tostring(title or book_id),
-                            tonumber(result.progress) or percent
-                        ), 2.5)
-                    end, { elapsed_seconds = elapsed })
-                    if not started then
-                        if busy then busy.close() end
-                        self:showInfo(_("无法开始上传进度：") .. tostring(start_err), 2.5)
-                    end
-                end,
-            }},
-            {{
-                text = _("暂不上传"),
-                callback = function() UIManager:close(dialog) end,
-            }},
-        },
-    }
-    UIManager:show(dialog)
+    local elapsed = self.sync_manager
+        and self.sync_manager:elapsedReadingSeconds(position.file_path) or 0
+    position.elapsed_seconds = elapsed
+    local started, start_err = pcall(uploader.upload, uploader, book_id, position,
+        function(result, err)
+            if not result then
+                logger.warn("WeReadSync: close upload failed, queued",
+                    tostring(book_id), tostring(err))
+                self:enqueuePendingUpload(book_id, title, position)
+                return
+            end
+            self:removePendingUpload(book_id)
+            self:recordLastSyncedPosition(book_id, position)
+            self:recordLastSync("uploaded", tonumber(result.progress) or percent)
+            if position.file_path then
+                self.settings:clearPendingCheckpoint(position.file_path)
+            end
+        end, { elapsed_seconds = elapsed })
+    if not started then
+        logger.warn("WeReadSync: close upload failed to start", tostring(start_err))
+        self:enqueuePendingUpload(book_id, title, position)
+    end
 end
 
 function WeReadSync:onCloseDocument()
@@ -620,7 +606,10 @@ function WeReadSync:onCloseDocument()
         position = self.last_position_snapshot
     end
     local binding = path and self.settings:getBookBinding(path) or nil
-    if path and position and not self.settings:getPendingCheckpoint(path) then
+    -- Always refresh the fallback checkpoint to the latest close
+    -- position; a stale checkpoint from a brief earlier open must
+    -- never survive and fight a later pull.
+    if path and position then
         local identity
         if binding then
             local ok, value = pcall(Identity.quickFromFile, path)
@@ -637,14 +626,19 @@ function WeReadSync:onCloseDocument()
     if path and position and type(binding) == "table" and tostring(binding.book_id or "") ~= "" then
         local book_id = tostring(binding.book_id)
         local title = tostring(binding.title or path:gsub(".*/", ""):gsub("%.[^%.]*$", ""))
-        if NetworkMgr:isOnline() and Cookie.hasLogin(self.settings:getWebCookies()) then
+        local action = Checkpoint.closeAction({
+            bound = true,
+            online = NetworkMgr:isOnline(),
+            logged_in = Cookie.hasLogin(self.settings:getWebCookies()),
+        })
+        if action == "silent_upload" then
             local uploader = self.uploader
             local settings = self.settings
             UIManager:nextTick(function()
-                self:promptUploadOnClose(title, book_id, position, uploader, settings)
+                self:silentUploadOnClose(title, book_id, position, uploader, settings)
             end)
         else
-            -- 离线或未登录时不弹窗，静默写入待补传队列
+            -- 离线或未登录时不弹窗，静默写入待补传队列，checkpoint 作兜底
             self:enqueuePendingUpload(book_id, title, position)
         end
     end
@@ -959,15 +953,25 @@ function WeReadSync:openLinkedBookAndSync(file_path)
     local active_rui = ReaderUI.instance
     if active_rui and active_rui.document and active_rui.document.file == file_path then
         local active_plugin = active_rui.weread_sync or self
+        -- Explicit cloud pull supersedes the local checkpoint.
+        if active_plugin.settings then
+            active_plugin.settings:clearPendingCheckpoint(file_path)
+        end
         UIManager:nextTick(function()
-            active_plugin:syncCurrentBook()
+            active_plugin:syncCurrentBook({
+                checkpoint_resolved = true,
+                suppress_checkpoint = true,
+                explicit_cloud_pull = true,
+            })
         end)
         return
     end
 
     pending_open_sync = {
         file_path = file_path,
-        expires_at = os.time() + 30,
+        -- Slow e-ink devices can take a while to open a book; keep the
+        -- explicit-pull intent alive long enough to reach onReaderReady.
+        expires_at = os.time() + 120,
     }
     local ok, err = pcall(ReaderUI.showReader, ReaderUI, file_path)
     if not ok then
@@ -1657,14 +1661,16 @@ function WeReadSync:showCheckpointChoiceDialog(checkpoint, current_position, on_
     end
     dialog = ButtonDialog:new{
         title = string.format(
-            _("发现上次关闭书籍时保存的进度。\n关闭时：%.2f%%\n当前：%.2f%%\n请选择如何处理。"),
+            _("本地进度不一致。\n上次关闭时本地进度：%.2f%%\n当前本地进度：%.2f%%\n请选择保留哪一个本地位置。"),
             checkpoint.percent,
             current_position and current_position.percent or 0
         ),
         buttons = {
-            {{ text = string.format(_("恢复关闭时进度（%.2f%%）"), checkpoint.percent),
+            {{ text = string.format(_("恢复上次关闭时本地进度（%.2f%%）"), checkpoint.percent),
                 callback = function() finish_choice("restore") end }},
-            {{ text = _("保留当前进度"), callback = function() finish_choice("keep") end }},
+            {{ text = string.format(_("保留当前本地进度（%.2f%%）"),
+                current_position and current_position.percent or 0),
+                callback = function() finish_choice("keep") end }},
             {{ text = _("稍后决定"), callback = function() finish_choice("later") end }},
         },
     }
@@ -1695,6 +1701,9 @@ function WeReadSync:showSyncChoiceDialog(snapshot, on_resolved)
             if not result then
                 self:showInfo(_("同步操作失败：") .. tostring(err))
             elseif result.action == "uploaded" then
+                if snapshot.file_path then
+                    self.settings:clearPendingCheckpoint(snapshot.file_path)
+                end
                 self:recordLastSync("uploaded", result.percent)
                 self:removePendingUpload(result.book_id or snapshot.book_id)
                 self:recordLastSyncedPosition(result.book_id or snapshot.book_id, snapshot.local_position)
@@ -1703,6 +1712,9 @@ function WeReadSync:showSyncChoiceDialog(snapshot, on_resolved)
                     result.percent, result.rt or 0
                 ))
             elseif result.action == "downloaded" then
+                if snapshot.file_path then
+                    self.settings:clearPendingCheckpoint(snapshot.file_path)
+                end
                 self:recordLastSync("downloaded", result.percent)
                 local jumped_pos = Position.fromUI(self.ui)
                 if not jumped_pos and result.percent then
@@ -1767,7 +1779,7 @@ function WeReadSync:showSyncChoiceDialog(snapshot, on_resolved)
     local title
     if snapshot.cloud_progress_available then
         title = string.format(
-            _("检测到进度差异。\n本地：%.2f%%\n云端：%.2f%%\n差值（云端−本地）：%+.2f 个百分点"),
+            _("本地与云端进度不一致，请选择。\n本地进度：%.2f%%\n云端进度：%.2f%%\n差值（云端−本地）：%+.2f 个百分点"),
             snapshot.local_position.percent,
             snapshot.cloud_position_percent or snapshot.cloud_percent,
             snapshot.delta
@@ -1803,21 +1815,45 @@ function WeReadSync:syncCurrentBook(options)
         end
     end
     local pending_checkpoint = request_path and self.settings:getPendingCheckpoint(request_path)
-    if pending_checkpoint and not options.checkpoint_resolved then
-        if not automatic then
+    if pending_checkpoint then
+        local decision = Checkpoint.decide(pending_checkpoint, nil, options)
+        if options.checkpoint_deferred then
+            -- Already decided to present local vs cloud; keep the
+            -- checkpoint until the user actually chooses.
+        elseif options.checkpoint_resolved or decision == "suppress_pull" then
+            -- Explicit cloud pull (or a checkpoint choice already made):
+            -- consume the checkpoint and proceed straight to sync/pull.
+            self.settings:clearPendingCheckpoint(request_path)
+        else
             local current, position_err = Position.fromUI(self.ui)
             if not current then
-                self:showInfo(_("无法读取当前阅读位置：") .. tostring(position_err))
+                if not automatic then
+                    self:showInfo(_("无法读取当前阅读位置：") .. tostring(position_err))
+                end
                 return
             end
-            self:showCheckpointChoiceDialog(pending_checkpoint, current, function()
-                self:syncCurrentBook({
-                    checkpoint_resolved = true,
-                    resume_auto_sync = self.settings:get("auto_sync", false) == true,
-                })
-            end)
+            if Checkpoint.decide(pending_checkpoint, current, options) == "prompt" then
+                if not automatic
+                    and self.settings:get("api_key", "") ~= ""
+                    and NetworkMgr:isOnline() then
+                    -- Fall through to the local-vs-cloud choice dialog
+                    -- below; checkpoint cleared only on actual choice.
+                elseif not automatic then
+                    self:showCheckpointChoiceDialog(pending_checkpoint, current, function()
+                        self:syncCurrentBook({
+                            checkpoint_resolved = true,
+                            resume_auto_sync = self.settings:get("auto_sync", false) == true,
+                        })
+                    end)
+                    return
+                else
+                    return
+                end
+            elseif Checkpoint.decide(pending_checkpoint, current, options) ~= "prompt" then
+                -- Trivial drift: silently clear and continue syncing.
+                self.settings:clearPendingCheckpoint(request_path)
+            end
         end
-        return
     end
     if self.settings:get("api_key", "") == "" then
         if not automatic then self:showInfo(_("请先「扫码连接微信读书」获取 Skill API Key。")) end
@@ -1836,7 +1872,7 @@ function WeReadSync:syncCurrentBook(options)
     -- page tracking without scheduling a duplicate initial cloud inspection.
     resumeAutoSyncAfterCheckpoint()
     local busy
-    if not automatic then
+    if not automatic and not options.explicit_cloud_pull then
         busy = self:showBusyDialog(_("正在同步当前书籍"), _("正在检查绑定与云端进度……"))
     end
     local function inspect_done(snapshot, err)
@@ -1874,7 +1910,7 @@ function WeReadSync:syncCurrentBook(options)
             return
         end
         if snapshot.status == "same" then
-            if not automatic then
+            if not automatic and not options.quiet_if_same then
                 self:showInfo(string.format(
                     _("本地与云端进度差异不超过 %.2f 个百分点，无需同步。\n本地：%.2f%%\n云端：%.2f%%"),
                     snapshot.tolerance,
@@ -1883,6 +1919,34 @@ function WeReadSync:syncCurrentBook(options)
                 ))
             end
             resumeAutoSyncAfterCheckpoint()
+            return
+        end
+        if options.explicit_cloud_pull and snapshot.cloud_progress_available then
+            -- User already chose "打开并拉取云端进度": cloud wins
+            -- unconditionally, no choice dialog, land on the anchor.
+            local ok_res = pcall(self.sync_manager.resolve,
+                self.sync_manager, self.ui, snapshot, "use_cloud", function(res)
+                    if res and res.action == "downloaded" then
+                        self.settings:clearPendingCheckpoint(request_path)
+                        self:removePendingUpload(res.book_id or snapshot.book_id)
+                        self:recordLastSync("downloaded", res.percent)
+                        local jumped = Position.fromUI(self.ui)
+                        if jumped then
+                            self:recordLastSyncedPosition(
+                                res.book_id or snapshot.book_id, jumped)
+                        end
+                        self:showBottomHint(string.format(
+                            _("✓ 已拉取云端进度 %.2f%%"),
+                            tonumber(res.percent) or 0), 2.5)
+                    else
+                        self:showInfo(_("拉取云端进度失败，请重试手动同步。"))
+                    end
+                    resumeAutoSyncAfterCheckpoint()
+                end)
+            if not ok_res then
+                self:showInfo(_("拉取云端进度失败，请重试手动同步。"))
+                resumeAutoSyncAfterCheckpoint()
+            end
             return
         end
         if automatic then

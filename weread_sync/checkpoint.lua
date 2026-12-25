@@ -2,6 +2,12 @@
 -- A checkpoint is only valid for the same bound book and file fingerprint.
 local Checkpoint = {}
 
+-- Only interrupt the reader when the saved close position differs
+-- meaningfully from where the book reopened. Tiny drift (e.g. the
+-- 0.20% -> 0.51% case seen on device) is silently discarded.
+Checkpoint.PROMPT_MIN_PERCENT_POINTS = 2
+Checkpoint.PROMPT_MIN_PAGES = 5
+
 function Checkpoint.create(position, binding, identity)
     if type(position) ~= "table" or type(binding) ~= "table"
         or type(position.file_path) ~= "string" or position.file_path == ""
@@ -48,15 +54,68 @@ function Checkpoint.matches(checkpoint, file_path, binding, identity)
     return true
 end
 
+--- True only for a meaningful difference: more than 2 percentage
+--- points, or more than 5 pages when page numbers are available.
+function Checkpoint.shouldPrompt(checkpoint, current_position)
+    if type(checkpoint) ~= "table" or type(current_position) ~= "table" then
+        return false
+    end
+    local saved = tonumber(checkpoint.percent)
+    local current = tonumber(current_position.percent)
+    if saved and current
+        and math.abs(saved - current) > Checkpoint.PROMPT_MIN_PERCENT_POINTS then
+        return true
+    end
+    local saved_page = tonumber(checkpoint.current_page)
+    local current_page = tonumber(current_position.current_page)
+    if saved_page and current_page
+        and math.abs(saved_page - current_page) > Checkpoint.PROMPT_MIN_PAGES then
+        return true
+    end
+    return false
+end
+
+--- Decide what to do with a pending checkpoint.
+--- options.explicit_cloud_pull: user explicitly chose
+--- "打开并拉取云端进度"; the cloud pull supersedes the local
+--- checkpoint, so it is consumed without ever prompting.
+--- Returns "suppress_pull", "prompt", or "clear_silent".
+function Checkpoint.decide(checkpoint, current_position, options)
+    options = type(options) == "table" and options or {}
+    if options.explicit_cloud_pull == true or options.suppress_checkpoint == true then
+        return "suppress_pull"
+    end
+    if Checkpoint.shouldPrompt(checkpoint, current_position) then
+        return "prompt"
+    end
+    return "clear_silent"
+end
+
 function Checkpoint.needsRestore(checkpoint, current_position, tolerance)
     if type(checkpoint) ~= "table" or type(current_position) ~= "table" then
         return false
     end
-    tolerance = math.max(0, tonumber(tolerance) or 0.01)
+    if tolerance == nil then
+        return Checkpoint.shouldPrompt(checkpoint, current_position)
+    end
+    tolerance = math.max(0, tonumber(tolerance) or 0)
     local saved = tonumber(checkpoint.percent)
     local current = tonumber(current_position.percent)
     if not saved or not current then return false end
     return math.abs(saved - current) > tolerance
+end
+
+--- What to do when a bound book closes. Latest local progress syncs to
+--- cloud silently; the checkpoint is only a fallback for offline /
+--- failed upload, and a later explicit pull always supersedes it.
+--- Returns "silent_upload", "queue_offline", or "none".
+function Checkpoint.closeAction(options)
+    options = type(options) == "table" and options or {}
+    if options.bound ~= true then return "none" end
+    if options.online == true and options.logged_in == true then
+        return "silent_upload"
+    end
+    return "queue_offline"
 end
 
 return Checkpoint

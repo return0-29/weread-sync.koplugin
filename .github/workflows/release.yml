@@ -1,0 +1,37 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and publish release if version is new
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          version="$(sed -n 's/.*version *= *"\([^"]*\)".*/\1/p' _meta.lua | head -n 1)"
+          test -n "$version"
+          tag="v$version"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists; skipping."
+            exit 0
+          fi
+          zip="weread-sync.koplugin-$tag.zip"
+          mkdir -p /tmp/pkg/weread-sync.koplugin
+          rsync -a --exclude .git --exclude .github --exclude .gitignore --exclude RELEASE_NOTES.md --exclude '*.muse-github-snapshot-sync.json' --exclude '*.muse-github-snapshot-sync.json.tmp-*' ./ /tmp/pkg/weread-sync.koplugin/
+          (cd /tmp/pkg && zip -r "$GITHUB_WORKSPACE/$zip" weread-sync.koplugin >/dev/null)
+          if [ -f RELEASE_NOTES.md ]; then
+            notes=RELEASE_NOTES.md
+          else
+            notes=/tmp/notes.md
+            git log -1 --pretty=%B > "$notes"
+          fi
+          gh release create "$tag" "$zip" --title "$tag" --notes-file "$notes"

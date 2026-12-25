@@ -106,5 +106,60 @@ local missing_entries = { { path = "weread-sync.koplugin/main.lua", mode = "file
 local _, mp = Updater.build_install_plan(missing_entries)
 eq(mp, "missing_required:_meta.lua")
 
+-- ── jsDelivr version.json 清单解析 ─────────────────────────────────────────
+local manifest_json = [[{
+  "version":"1.3.2","tag":"v1.3.2",
+  "asset_name":"weread-sync.koplugin-v1.3.2.zip","size":168000,
+  "sha256":"abc123","notes":"stable channel"
+}]]
+local man, merr = Updater.parse_version_manifest(manifest_json)
+assert(man, merr)
+eq(man.version, "1.3.2"); eq(man.tag, "v1.3.2")
+eq(man.asset_name, "weread-sync.koplugin-v1.3.2.zip")
+eq(man.asset_size, 168000); eq(man.sha256, "abc123")
+eq(man.channel, "jsdelivr")
+eq(man.download_url,
+    "https://cdn.jsdelivr.net/gh/return0-29/weread-sync.koplugin@main/dist/weread-sync.koplugin-v1.3.2.zip")
+eq(man.download_urls[2],
+    "https://fastly.jsdelivr.net/gh/return0-29/weread-sync.koplugin@main/dist/weread-sync.koplugin-v1.3.2.zip")
+eq(man.download_urls[3],
+    "https://github.com/return0-29/weread-sync.koplugin/releases/download/v1.3.2/weread-sync.koplugin-v1.3.2.zip")
+local _, merr2 = Updater.parse_version_manifest("not json")
+eq(merr2, "invalid_manifest_json")
+local _, merr3 = Updater.parse_version_manifest('{"asset_name":"x.zip"}')
+eq(merr3, "manifest_missing_version")
+
+-- ── 候选顺序：jsDelivr 清单优先，GitHub 镜像优先、官方垫底 ────────────────
+local check = Updater.build_check_candidates()
+eq(check[1].kind, "manifest")
+eq(check[1].url,
+    "https://cdn.jsdelivr.net/gh/return0-29/weread-sync.koplugin@main/dist/version.json")
+eq(check[2].kind, "manifest")
+assert(check[2].url:find("fastly.jsdelivr.net", 1, true), "fastly second")
+eq(check[3].kind, "release")
+assert(check[3].url:find("gh-proxy.com", 1, true), "mirror before official")
+eq(check[#check].url,
+    "https://api.github.com/repos/return0-29/weread-sync.koplugin/releases/latest",
+    "official last")
+for _, candidate in ipairs(check) do
+    assert(not candidate.url:find("ghfast.top", 1, true), "dead mirror removed")
+    assert(not candidate.url:find("moeyy", 1, true), "dead mirror removed")
+    assert(not candidate.url:find("ghproxy.net", 1, true), "slow mirror removed")
+end
+
+-- ── 下载候选展开：CDN 双域名 + GitHub 镜像展开，去重保序 ───────────────────
+local dl = Updater.build_download_candidates(man.download_urls)
+eq(dl[1], man.download_urls[1])
+eq(dl[2], man.download_urls[2])
+assert(dl[3]:find("gh-proxy.com", 1, true), "github asset via mirror first")
+eq(dl[#dl], man.download_urls[3], "official asset last")
+local seen = {}
+for _, url in ipairs(dl) do
+    assert(not seen[url], "duplicate candidate: " .. url)
+    seen[url] = true
+end
+local single = Updater.build_download_candidates("https://example.com/x.zip")
+eq(#single, 1); eq(single[1], "https://example.com/x.zip")
+
 restore()
 print("updater_spec: OK")

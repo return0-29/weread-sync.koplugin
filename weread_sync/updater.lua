@@ -6,7 +6,9 @@
 --
 -- 安全要点：
 --   * 只认正式 Release（过滤 draft / prerelease）。
---   * 下载走 GitHub 官方 API 与 assets 的 browser_download_url，带 User-Agent。
+--   * 主通道 jsDelivr CDN（仓库 dist/version.json + dist/*.zip，大陆节点
+--     稳定）；回退 GitHub API + 镜像列表（镜像优先、官方垫底）。
+--   * version.json 带 zip 的 sha256，下载后校验，不符则换下一个候选。
 --   * 解压只接受 zip 内 wead-sync.koplugin/ 单根目录下的文件，拒绝 .. 穿越、
 --     绝对路径、隐藏文件与 .git，防止覆盖插件目录之外的任何东西。
 --   * 替换前把当前目录改名为 <name>.bak；新目录校验完整后才切换，任一步
@@ -21,13 +23,22 @@ local Updater = {}
 Updater.__index = Updater
 
 local USER_AGENT = "weread-sync-updater"
-local API_LATEST = "https://api.github.com/repos/return0-29/weread-sync.koplugin/releases/latest"
+local REPO = "return0-29/weread-sync.koplugin"
+local API_LATEST = "https://api.github.com/repos/" .. REPO .. "/releases/latest"
+-- jsDelivr 主通道：仓库 main 分支 dist/ 下的版本清单与更新包。
+local CDN_HOSTS = { "cdn.jsdelivr.net", "fastly.jsdelivr.net" }
+local MANIFEST_PATH = "/gh/" .. REPO .. "@main/dist/version.json"
+local DIST_PATH = "/gh/" .. REPO .. "@main/dist/"
+-- GitHub 镜像（2026-12-25 实测可用，按速度排序；官方垫底）。
 local MIRROR_PREFIXES = {
-    "https://ghfast.top/",
     "https://gh-proxy.com/",
-    "https://ghproxy.net/",
     "https://gh.llkk.cc/",
-    "https://github.moeyy.xyz/",
+    "https://fastgit.cc/",
+    "https://gh-proxy.org/",
+    "https://hk.gh-proxy.org/",
+    "https://cdn.gh-proxy.org/",
+    "https://edgeone.gh-proxy.org/",
+    "https://github.ednovas.xyz/",
 }
 local PLUGIN_DIR_NAME = "weread-sync.koplugin"
 local BACKUP_SUFFIX = ".bak"
@@ -113,6 +124,54 @@ function Updater.parse_release(body)
     }
 end
 
+--- 解析 jsDelivr dist/version.json，返回与 parse_release 相同的结构。
+--- 字段：version, tag, asset_name, size, sha256, notes。
+function Updater.parse_version_manifest(body)
+    if type(body) ~= "string" or body == "" then return nil, "empty_manifest_response" end
+    local ok, data = pcall(decode, body)
+    if not ok or type(data) ~= "table" then return nil, "invalid_manifest_json" end
+    local version = tostring(data.version or ""):gsub("^%s*v", ""):gsub("%s+$", "")
+    if version == "" or #Updater.parse_version(version) == 0 then
+        return nil, "manifest_missing_version"
+    end
+    local tag = tostring(data.tag or ("v" .. version))
+    local asset_name = tostring(data.asset_name or "")
+    if asset_name == "" then asset_name = "weread-sync.koplugin-" .. tag .. ".zip" end
+    local download_urls = {}
+    for _, host in ipairs(CDN_HOSTS) do
+        download_urls[#download_urls + 1] = "https://" .. host .. DIST_PATH .. asset_name
+    end
+    -- GitHub Release 资产作为再下一层回退（downloadAsync 会展开镜像）。
+    download_urls[#download_urls + 1] =
+        "https://github.com/" .. REPO .. "/releases/download/" .. tag .. "/" .. asset_name
+    return {
+        tag = tag,
+        version = version,
+        name = tag,
+        notes = tostring(data.notes or ""),
+        html_url = "https://github.com/" .. REPO .. "/releases/tag/" .. tag,
+        download_url = download_urls[1],
+        download_urls = download_urls,
+        asset_name = asset_name,
+        asset_size = tonumber(data.size or 0) or 0,
+        sha256 = tostring(data.sha256 or ""),
+        channel = "jsdelivr",
+    }
+end
+
+--- 检查更新的候选 URL 顺序：jsDelivr 清单（双域名）→ GitHub API
+--- （镜像优先、官方垫底）。返回 { {url=..., kind="manifest"|"release"}, ... }
+function Updater.build_check_candidates(api_url)
+    local candidates = {}
+    for _, host in ipairs(CDN_HOSTS) do
+        candidates[#candidates + 1] = { url = "https://" .. host .. MANIFEST_PATH, kind = "manifest" }
+    end
+    for _, url in ipairs(Updater.build_candidate_urls(api_url or API_LATEST)) do
+        candidates[#candidates + 1] = { url = url, kind = "release" }
+    end
+    return candidates
+end
+
 --- 校验 zip 内一条路径是否安全，返回归一化相对路径或 nil, err。
 function Updater.safe_relative(entry_path)
     if type(entry_path) ~= "string" or entry_path == "" then return nil, "empty_entry" end
@@ -168,13 +227,45 @@ function Updater:new(opts)
     }, self)
 end
 
+--- 单个 URL 的候选展开：GitHub 系 URL 镜像优先、官方垫底（大陆直连
+--- 官方常超时）；jsDelivr URL 补另一个 CDN 域名；其余原样。
 function Updater.build_candidate_urls(url)
     url = tostring(url or "")
-    local candidates = { url }
     if url:match("^https://github%.com/") or url:match("^https://api%.github%.com/")
         or url:match("^https://objects%.githubusercontent%.com/") then
+        local candidates = {}
         for _, prefix in ipairs(MIRROR_PREFIXES) do
             candidates[#candidates + 1] = prefix .. url
+        end
+        candidates[#candidates + 1] = url
+        return candidates
+    end
+    for _, host in ipairs(CDN_HOSTS) do
+        local prefix = "https://" .. host .. "/"
+        if url:sub(1, #prefix) == prefix then
+            local candidates = { url }
+            for _, other in ipairs(CDN_HOSTS) do
+                if other ~= host then
+                    candidates[#candidates + 1] =
+                        "https://" .. other .. "/" .. url:sub(#prefix + 1)
+                end
+            end
+            return candidates
+        end
+    end
+    return { url }
+end
+
+--- 把一个或多个 URL 展开成去重后的候选列表（保持顺序）。
+function Updater.build_download_candidates(urls)
+    if type(urls) == "string" then urls = { urls } end
+    local candidates, seen = {}, {}
+    for _, url in ipairs(urls or {}) do
+        for _, candidate in ipairs(Updater.build_candidate_urls(url)) do
+            if candidate ~= "" and not seen[candidate] then
+                seen[candidate] = true
+                candidates[#candidates + 1] = candidate
+            end
         end
     end
     return candidates
@@ -221,28 +312,35 @@ local function curl_fetch_text_ipv4(url, timeout)
     return nil
 end
 
---- 后台请求 releases/latest，支持 IPv4 优先、镜像回退与 curl -4 兜底，回调 (result, err)。
+--- 后台检查更新：jsDelivr 清单优先，回退 GitHub API（镜像优先）。
+--- 每候选超时 8 秒，回调 (result, err)。
 function Updater:checkAsync(callback)
-    local api_url, timeout = self.api_url, self.timeout
-    local candidates = Updater.build_candidate_urls(api_url)
+    local api_url = self.api_url
+    local timeout = math.min(tonumber(self.timeout) or 15, 8)
+    local candidates = Updater.build_check_candidates(api_url)
     return Subprocess.run(function()
         local http = require("socket.http")
         local ltn12 = require("ltn12")
         local socketutil = require("socketutil")
         local last_err = "update_check_failed"
-        for _, target_url in ipairs(candidates) do
+        local function acceptable(kind, body)
+            if kind == "manifest" then
+                return body:find('"version"', 1, true) and body:find('"asset_name"', 1, true)
+            end
+            return body:find('"tag_name"', 1, true)
+        end
+        for _, candidate in ipairs(candidates) do
             local response = {}
             local ok_req, res, code, _, err = HttpUtil.requestIPv4(http, socketutil, {
-                url = target_url,
+                url = candidate.url,
                 method = "GET",
-                headers = { ["User-Agent"] = USER_AGENT, ["Accept"] = "application/vnd.github+json" },
+                headers = { ["User-Agent"] = USER_AGENT, ["Accept"] = "application/json" },
                 sink = ltn12.sink.table(response),
             }, timeout, timeout)
             local body = table.concat(response)
-            if ok_req and HttpUtil.isOkStatus(code) and body ~= "" then
-                if body:find('"tag_name"', 1, true) then
-                    return { ok = true, body = body, code = code }
-                end
+            if ok_req and HttpUtil.isOkStatus(code) and body ~= ""
+                and acceptable(candidate.kind, body) then
+                return { ok = true, body = body, code = code, kind = candidate.kind }
             end
             if not ok_req then
                 last_err = tostring(res or "request_error")
@@ -251,10 +349,10 @@ function Updater:checkAsync(callback)
             end
         end
         -- LuaSocket 全部失败（如子进程 DNS/IPv6 异常）时，用系统 curl -4 再试一遍
-        for _, target_url in ipairs(candidates) do
-            local body = curl_fetch_text_ipv4(target_url, math.max(15, timeout))
-            if body and body:find('"tag_name"', 1, true) then
-                return { ok = true, body = body, code = 200 }
+        for _, candidate in ipairs(candidates) do
+            local body = curl_fetch_text_ipv4(candidate.url, math.max(15, timeout))
+            if body and acceptable(candidate.kind, body) then
+                return { ok = true, body = body, code = 200, kind = candidate.kind }
             end
         end
         if last_err:lower():find("name resolution", 1, true) then
@@ -267,16 +365,34 @@ function Updater:checkAsync(callback)
             callback(nil, packet.err or err or "update_check_failed")
             return
         end
-        local result, perr = Updater.parse_release(packet.body)
+        local result, perr
+        if packet.kind == "manifest" then
+            result, perr = Updater.parse_version_manifest(packet.body)
+        else
+            result, perr = Updater.parse_release(packet.body)
+        end
         if not result then callback(nil, perr); return end
         callback(result)
-    end, math.max(90, timeout * #candidates * 2 + 15))
+    end, math.max(120, timeout * #candidates * 2 + 15))
 end
 
---- 后台下载 zip 到 dest_path，支持 IPv4 强制、GitHub 镜像回退与 curl -4 兜底，回调 (dest_path, err)。
-function Updater:downloadAsync(url, dest_path, callback)
+local function zip_sha256_ok(path, expected)
+    if not expected or expected == "" then return true end
+    local ok_crypto, Crypto = pcall(require, "weread_sync/crypto")
+    if not ok_crypto or not Crypto.sha256_hex then return true end
+    local f = io.open(path, "rb")
+    if not f then return false end
+    local data = f:read("*a") or ""
+    f:close()
+    return Crypto.sha256_hex(data):lower() == tostring(expected):lower()
+end
+
+--- 后台下载 zip 到 dest_path：url 可为字符串或 URL 列表（jsDelivr 优先、
+--- GitHub 镜像回退、curl -4 兜底）；expected_sha256 非空时校验，
+--- 不符则换下一个候选。回调 (dest_path, err)。
+function Updater:downloadAsync(url, dest_path, callback, expected_sha256)
     local timeout = self.timeout
-    local candidates = Updater.build_candidate_urls(url)
+    local candidates = Updater.build_download_candidates(url)
     return Subprocess.run(function()
         local http = require("socket.http")
         local ltn12 = require("ltn12")
@@ -293,7 +409,8 @@ function Updater:downloadAsync(url, dest_path, callback)
                 sink = ltn12.sink.file(file),
             }, timeout, timeout)
             pcall(file.close, file)
-            if ok_req and HttpUtil.isOkStatus(code) and is_valid_zip(dest_path) then
+            if ok_req and HttpUtil.isOkStatus(code) and is_valid_zip(dest_path)
+                and zip_sha256_ok(dest_path, expected_sha256) then
                 return { ok = true, path = dest_path }
             end
             os.remove(dest_path)
@@ -306,7 +423,8 @@ function Updater:downloadAsync(url, dest_path, callback)
         -- LuaSocket 全部失败（如部分系统 IPv6/TLS 限制）时，尝试系统 curl -4 走加速镜像下载
         for _, target_url in ipairs(candidates) do
             os.remove(dest_path)
-            if curl_download_ipv4(target_url, dest_path, math.max(30, timeout * 2)) and is_valid_zip(dest_path) then
+            if curl_download_ipv4(target_url, dest_path, math.max(30, timeout * 2))
+                and is_valid_zip(dest_path) and zip_sha256_ok(dest_path, expected_sha256) then
                 return { ok = true, path = dest_path }
             end
             os.remove(dest_path)

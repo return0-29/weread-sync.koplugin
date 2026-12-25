@@ -1,3 +1,8 @@
+## v1.3.2
+
+- **检查更新改走 jsDelivr CDN 主通道**：版本清单与更新包放在仓库 `dist/` 下，经 jsDelivr（大陆节点）分发，不再先卡 GitHub 官方；下载后校验 sha256。
+- **GitHub 镜像回退扩容并提速**：镜像优先、官方垫底，新增 gh-proxy.org 系列、fastgit.cc、github.ednovas.xyz 等实测可用镜像，移除已失效的 ghfast.top / github.moeyy.xyz 与过慢的 ghproxy.net（>8 秒）；每候选超时上限 8 秒。
+
 ## v1.3.1
 
 - 修复本地书架关联标签刷新：绑定/解除绑定成功后立即刷新正在显示的本地书架，不再短暂显示旧的「未关联」（或「已关联」）标签。

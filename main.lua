@@ -2231,7 +2231,8 @@ function WeReadSync:downloadAndInstall(result)
     end
     local dest = self.updater.data_dir .. "/weread-sync-update-" .. result.version .. ".zip"
     local busy = self:showDownloadProgressDialog(_("下载更新包"), result.asset_name, dest, result.asset_size)
-    local started, start_err = pcall(self.updater.downloadAsync, self.updater, result.download_url, dest, function(zip_path, err)
+    local started, start_err = pcall(self.updater.downloadAsync, self.updater,
+        result.download_urls or result.download_url, dest, function(zip_path, err)
         if busy then
             if zip_path and busy.finish then
                 busy.finish()
@@ -2260,7 +2261,7 @@ function WeReadSync:downloadAndInstall(result)
             self.settings:set("pending_restart_notice", tostring(result.version or true))
             self:showRestartPrompt()
         end)
-    end)
+    end, result.sha256)
     if not started then
         if busy then busy.close() end
         self:showInfo(_("无法开始下载：") .. tostring(start_err))

@@ -21,3 +21,4 @@ Thumbs.db
 *.zip
 
 !weread_sync/settings.lua
+!dist/*.zip
